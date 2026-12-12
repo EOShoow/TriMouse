@@ -37,7 +37,10 @@ struct ButtonOutput {
     }
     var frontPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     var activate: @MainActor (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.activate() ?? false }
-    var perform: @MainActor (BindingAction) -> Void = EventOutput.perform
+    var perform: @MainActor (BindingAction, ShortcutTarget?) -> Void = { EventOutput.perform($0, target: $1) }
+    var pinch: @MainActor (Double, CGGesturePhase, CGPoint, pid_t) -> Bool = { Magnification.post($0, phase: $1, at: $2, to: $3) }
+    var zoom: @MainActor (Double, CGPoint, pid_t) -> Bool = { Magnification.post($0, at: $1, to: $2) }
+    var pan: @MainActor (CGPoint, ScrollTarget) -> Void = { EventOutput.pixel($0, target: $1) }
 }
 
 @MainActor
@@ -47,6 +50,10 @@ public final class MouseEventTap {
             animator.cancel()
             lastWheel = nil
             if oldValue.cursor != config.cursor { cursor = CursorEngine() }
+            if running && oldValue.keyboard.shortcuts.isEmpty != config.keyboard.shortcuts.isEmpty {
+                stop()
+                _ = start()
+            }
         }
     }
     private var port: CFMachPort?
@@ -55,6 +62,20 @@ public final class MouseEventTap {
     private let animator = SmoothScrollAnimator()
     private var cursor = CursorEngine()
     private var buttons = ButtonGestureEngine()
+    private var keyBindings = KeyBindings()
+    private var buttonHit: (AXUIElement, pid_t)?
+    private struct Pinch {
+        let button: Int
+        let point: CGPoint
+        let pid: pid_t
+        let previous: pid_t?
+        var pending = 0.0
+        var began = false
+        var released = false
+    }
+    private var pinch: Pinch?
+    private var pinchTicket = 0
+    private var heldScroll: [Int: ScrollSettings] = [:]
     private var holds: [Int: DispatchSourceTimer] = [:]
     private var generation = 0
     var output = ButtonOutput()
@@ -66,8 +87,9 @@ public final class MouseEventTap {
     public func start() -> Bool {
         if running { return true }
         stop()
-        let types: [CGEventType] = [.scrollWheel, .mouseMoved, .leftMouseDown, .leftMouseDragged,
+        var types: [CGEventType] = [.scrollWheel, .mouseMoved, .leftMouseDown, .leftMouseDragged,
             .leftMouseUp, .rightMouseDragged, .otherMouseDown, .otherMouseDragged, .otherMouseUp]
+        if !config.keyboard.shortcuts.isEmpty { types += [.keyDown, .keyUp] }
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let callback: CGEventTapCallBack = { _, type, event, context in
             guard let context else { return Unmanaged.passUnretained(event) }
@@ -90,11 +112,16 @@ public final class MouseEventTap {
 
     private func resetInput() {
         animator.cancel()
+        EventOutput.stop()
         for item in holds.values { item.cancel() }
         holds.removeAll()
         generation &+= 1
         lastWheel = nil
         buttons = ButtonGestureEngine()
+        keyBindings = KeyBindings()
+        buttonHit = nil
+        heldScroll.removeAll()
+        finishPinch(.cancelled)
         cursor = CursorEngine()
     }
 
@@ -115,6 +142,11 @@ public final class MouseEventTap {
         guard event.getIntegerValueField(.eventSourceUserData) != EventOutput.marker else { return false }
         let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
         switch type {
+        case .keyDown, .keyUp:
+            return keyBindings.consume(type, event, settings: config.keyboard) { [output] action in
+                guard let pid = output.frontPID(), pid > 0 else { return }
+                output.perform(action, ShortcutTarget(targetPID: pid, frontPID: output.frontPID))
+            }
         case .scrollWheel:
             return wheel(event, now)
         case .otherMouseDown, .otherMouseDragged, .otherMouseUp:
@@ -122,10 +154,30 @@ public final class MouseEventTap {
             if side(type, event, time) { return true }
             if type == .otherMouseDragged { adjust(event) }
         case .leftMouseDown:
+            buttonHit = nil
             cursor.leftDown(at: event.location)
+            if config.cursor.leftClickThrough || config.profiles.values.contains(where: { $0.leftClickThrough == true }),
+               event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift]).isEmpty,
+               let owner = windows.owner(at: event.location, time: now), owner.processIdentifier != output.frontPID(),
+               PerAppProfileResolver.resolve(config, underPointer: owner.bundleIdentifier, frontmost: nil).cursor.leftClickThrough,
+               let button = MouseControls.button(event.location, pid: owner.processIdentifier),
+               output.activate(owner.processIdentifier) {
+                buttonHit = (button, owner.processIdentifier)
+                return true
+            }
         case .leftMouseUp:
             cursor.leftUp()
+            if let (button, pid) = buttonHit {
+                buttonHit = nil
+                let point = event.location
+                DispatchQueue.main.async { [weak self, generation] in
+                    guard let self, self.generation == generation, self.output.frontPID() == pid else { return }
+                    MouseControls.release(button, at: point, pid: pid)
+                }
+                return true
+            }
         case .leftMouseDragged:
+            if buttonHit != nil { return true }
             if config.cursor.leftDragLimit && cursor.suppressDrag(at: event.location, deadzone: config.cursor.leftDragDeadzone) { return true }
             adjust(event)
         case .mouseMoved, .rightMouseDragged:
@@ -136,7 +188,7 @@ public final class MouseEventTap {
     }
 
     private func adjust(_ event: CGEvent) {
-        guard config.cursor.enabled else { return }
+        guard config.cursor.enabled, !config.cursor.hardwareCalibration else { return }
         let dx = event.getDoubleValueField(.mouseEventDeltaX)
         let dy = event.getDoubleValueField(.mouseEventDeltaY)
         let scaled = cursor.scaled(CGPoint(x: dx, y: dy), settings: config.cursor)
@@ -156,16 +208,32 @@ public final class MouseEventTap {
         let effective = PerAppProfileResolver.resolve(config, underPointer: owner?.bundleIdentifier,
                                                       frontmost: front?.bundleIdentifier)
         let inactive = owner != nil && owner?.processIdentifier != front?.processIdentifier
-        let delta = CGPoint(x: event.getDoubleValueField(.scrollWheelEventDeltaAxis2),
-                            y: event.getDoubleValueField(.scrollWheelEventDeltaAxis1))
+        // 一个离散滚轮报告视为一格，避免将 macOS 已加速的行数再当成格数。
+        let delta = Self.notches(event)
         let pid = owner?.processIdentifier ?? front?.processIdentifier
+        let s = effective.scroll
+        if s.enabled, let pid {
+            if inactive && s.scrollThrough { _ = output.activate(pid) }
+            if let zoom = s.controlZoom(delta.y, flags: event.flags, pan: false),
+               output.zoom(zoom, event.location, pid) {
+                lastWheel = nil
+                animator.cancel()
+                return true
+            }
+            if let inc = s.sliderIncrement(delta, flags: event.flags),
+               MouseControls.slider(event.location, pid: pid, increment: inc) {
+                lastWheel = nil
+                animator.cancel()
+                return true
+            }
+        }
         var interval: TimeInterval?
         if let lastWheel, lastWheel.pid == pid,
            lastWheel.delta.x * delta.x + lastWheel.delta.y * delta.y > 0 {
             interval = now - lastWheel.time
         }
         guard let out = scroll.process(delta: delta, continuous: false, flags: event.flags,
-                                       inactive: inactive, settings: effective.scroll, interval: interval) else {
+                                       inactive: inactive, settings: s, interval: interval) else {
             lastWheel = nil
             animator.cancel()
             return false
@@ -174,25 +242,36 @@ public final class MouseEventTap {
         let target = ScrollTarget(pid: out.forwardToWindow ? owner?.processIdentifier : nil,
             location: event.location, flags: out.flags, owner: owner?.bundleIdentifier ?? front?.bundleIdentifier)
         if out.smooth {
-            animator.feed(CGPoint(x: out.delta.x * 10, y: out.delta.y * 10), target: target)
+            animator.feedWheel(out.delta, target: target, settings: s)
             return true
         }
         animator.cancel()
         out.apply(to: event)
-        if let pid = target.pid { EventOutput.post(event, pid: pid); return true }
+        // 保留原始事件的窗口路由信息，避免改投应用进程时丢失窗口号。
         return false
+    }
+
+    static func notches(_ event: CGEvent) -> CGPoint {
+        func unit(_ field: CGEventField) -> Double {
+            Double(event.getIntegerValueField(field).signum())
+        }
+        return CGPoint(x: unit(.scrollWheelEventDeltaAxis2), y: unit(.scrollWheelEventDeltaAxis1))
     }
 
     private func side(_ type: CGEventType, _ event: CGEvent, _ now: TimeInterval) -> Bool {
         let number = Int(event.getIntegerValueField(.mouseEventButtonNumber))
         if type == .otherMouseDown {
+            // 重复 down 不重置同一次按住的计时，也不能使已触发的长按再次生效。
+            if buttons.owns(number) { return true }
+            if pinch?.released == true { finishPinch(.cancelled) }
             var active = config
-            if config.profiles.values.contains(where: { $0.buttons != nil }) {
+            if !config.profiles.isEmpty {
                 let owner = windows.owner(at: event.location, time: now)
                 active = PerAppProfileResolver.resolve(config, underPointer: owner?.bundleIdentifier,
                                                         frontmost: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
             }
             guard buttons.down(number, at: event.location, time: now, config: active) else { return false }
+            heldScroll[number] = active.scroll
             animator.cancel()
             holds.removeValue(forKey: number)?.cancel()
             if let deadline = buttons.longPressDeadline(number) { scheduleHold(number, deadline: deadline) }
@@ -202,7 +281,11 @@ public final class MouseEventTap {
         let effects = type == .otherMouseUp ? buttons.up(number, at: event.location, time: now)
                                             : buttons.drag(number, to: event.location, time: now)
         if buttons.longPressDeadline(number) == nil { holds.removeValue(forKey: number)?.cancel() }
-        apply(effects, at: event.location)
+        apply(effects, at: event.location, number: number, flags: event.flags)
+        if type == .otherMouseUp {
+            heldScroll[number] = nil
+            if pinch?.button == number { finishPinch(.ended) }
+        }
         return true
     }
 
@@ -223,34 +306,129 @@ public final class MouseEventTap {
         timer.resume()
     }
 
-    private func apply(_ effects: [ButtonGestureEngine.Effect], at point: CGPoint) {
+    private func finishPinch(_ phase: CGGesturePhase) {
+        guard let current = pinch else { return }
+        if phase == .ended && !current.began {
+            pinch?.released = true
+            return
+        }
+        pinch = nil
+        pinchTicket &+= 1
+        if current.began { _ = output.pinch(0, phase, current.point, current.pid) }
+    }
+
+    private func beginPinch(ticket: Int, retries: Int) {
+        guard ticket == pinchTicket, let current = pinch, !current.began else { return }
+        if current.previous != nil {
+            let front = output.frontPID()
+            if front != current.pid {
+                guard retries > 0, front == current.previous else { finishPinch(.cancelled); return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
+                    self?.beginPinch(ticket: ticket, retries: retries - 1)
+                }
+                return
+            }
+            guard output.ownerPID(current.point) == current.pid else { finishPinch(.cancelled); return }
+        }
+        guard output.pinch(0, .began, current.point, current.pid) else { finishPinch(.cancelled); return }
+        pinch?.began = true
+        _ = output.pinch(current.pending, .changed, current.point, current.pid)
+        if current.released { finishPinch(.ended) }
+    }
+
+    private func magnify(_ amount: Double, at point: CGPoint, button: Int, raise: Bool) {
+        let step = amount.limited(-0.5...0.5)
+        if let current = pinch {
+            guard current.button == button else { return }
+            if !current.began {
+                pinch?.pending = (current.pending + step).limited(-0.5...0.5)
+                return
+            }
+            if raise && output.frontPID() != current.pid { finishPinch(.cancelled); return }
+            if !output.pinch(step, .changed, current.point, current.pid) { finishPinch(.cancelled) }
+            return
+        }
+        let front = output.frontPID()
+        guard let pid = output.ownerPID(point) ?? front, pid > 0 else { return }
+        let activating = raise && front != pid
+        if activating && (front == nil || !output.activate(pid)) { return }
+        pinch = Pinch(button: button, point: point, pid: pid, previous: activating ? front : nil, pending: step)
+        beginPinch(ticket: pinchTicket, retries: 20)
+    }
+
+    private func apply(_ effects: [ButtonGestureEngine.Effect], at point: CGPoint,
+                       number: Int = -1, flags: CGEventFlags = []) {
+        let scroll = heldScroll[number] ?? config.scroll
+        let gain = scroll.gain(flags)
         let target = ScrollTarget(pid: nil, location: point, flags: [], owner: nil)
         for effect in effects {
             switch effect {
             case .perform(let action):
-                // 激活窗口和唤出应用可能较慢，先退出同步 event tap 回调。
+                // 穿透快捷键在动作确定时锁定窗口和前台。无法确认时不回退到原前台。
+                let through = action.clickThrough && action.supportsClickThrough
+                let pinned = through && action.needsShortcutTarget
+                let initialFront = action.needsShortcutTarget ? output.frontPID() : nil
+                let initialOwner = pinned ? output.ownerPID(point) : nil
+                if pinned && ((initialOwner ?? 0) <= 0 || (initialFront ?? 0) <= 0) { continue }
                 DispatchQueue.main.async { [weak self, generation] in
                     guard let self, self.generation == generation else { return }
-                    if action.clickThrough, let pid = self.output.ownerPID(point), pid != self.output.frontPID() {
+                    guard through else { self.perform(action, pid: initialFront); return }
+                    let owner = self.output.ownerPID(point)
+                    let front = self.output.frontPID()
+                    if pinned && (owner != initialOwner || front != initialFront) { return }
+                    if let pid = owner, pid != front {
                         guard self.output.activate(pid) else { return }
-                        self.performWhenActive(action, pid: pid, generation: generation, retries: 20)
-                    } else {
-                        self.output.perform(action)
-                    }
+                        self.performWhenActive(action, pid: pid, point: point, initialFront: initialFront,
+                                               generation: generation, retries: 20)
+                    } else { self.perform(action, pid: owner) }
                 }
-            case .pan(let delta): EventOutput.pixel(delta, target: target)
-            case .inertia(let delta): animator.feed(delta, target: target)
+            case .magnify(let change):
+                magnify(change * gain, at: point, button: number, raise: true)
+            case .pan(let delta):
+                if scroll.controlPass && flags.contains(.maskControl) {
+                    if let amount = scroll.controlZoom(-delta.y, flags: flags, pan: true) {
+                        magnify(amount, at: point, button: number, raise: false)
+                    }
+                } else {
+                    if pinch?.button == number { finishPinch(.ended) }
+                    output.pan(CGPoint(x: delta.x * gain, y: delta.y * gain), target)
+                }
+            case .inertia(let delta):
+                if pinch?.button != number && !(scroll.controlPass && flags.contains(.maskControl)) {
+                    animator.feed(CGPoint(x: delta.x * gain, y: delta.y * gain), target: target)
+                }
             }
         }
     }
 
+    private func perform(_ action: BindingAction, pid: pid_t?) {
+        guard action.needsShortcutTarget else { output.perform(action, nil); return }
+        guard let pid, pid > 0 else { return }
+        output.perform(action, ShortcutTarget(targetPID: pid, frontPID: output.frontPID))
+    }
+
     // activate() 只表示系统受理请求。等前台 PID 一致再发送，避免将快捷键发给原窗口。
-    private func performWhenActive(_ action: BindingAction, pid: pid_t, generation: Int, retries: Int) {
+    private func performWhenActive(_ action: BindingAction, pid: pid_t, point: CGPoint, initialFront: pid_t?,
+                                   generation: Int, retries: Int) {
         guard self.generation == generation else { return }
-        if output.frontPID() == pid { output.perform(action); return }
+        let front = output.frontPID()
+        if front == pid {
+            if action.needsShortcutTarget && output.ownerPID(point) != pid { return }
+            perform(action, pid: pid)
+            return
+        }
+        // 等待激活期间若另一个应用获得焦点，取消这次快捷键。
+        if action.needsShortcutTarget && front != initialFront { return }
         guard retries > 0 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
-            self?.performWhenActive(action, pid: pid, generation: generation, retries: retries - 1)
+            self?.performWhenActive(action, pid: pid, point: point, initialFront: initialFront,
+                                    generation: generation, retries: retries - 1)
         }
+    }
+}
+
+private extension BindingAction {
+    var needsShortcutTarget: Bool {
+        (kind == .shortcut && desktopKey == nil) || kind == .zoomIn || kind == .zoomOut
     }
 }

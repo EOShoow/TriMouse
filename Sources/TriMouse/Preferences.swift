@@ -3,6 +3,7 @@ import ServiceManagement
 import TriMouseCore
 
 struct Preferences: View {
+    static let size = CGSize(width: 800, height: 650)
     @ObservedObject var model: AppModel
     private func tab(_ index: Int, _ label: String, _ symbol: String) -> some View {
         let selected = model.tab == index
@@ -11,7 +12,7 @@ struct Preferences: View {
                 Image(systemName: symbol).font(.system(size: 19, weight: .medium)).frame(height: 22)
                 Text(label).font(.callout)
             }
-            .frame(width: 100, height: 54)
+            .frame(width: 108, height: 54)
             .foregroundStyle(selected ? Color.accentColor : Color.primary)
             .background(selected ? Color.accentColor.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
@@ -24,6 +25,7 @@ struct Preferences: View {
                 tab(0, "滚轮", "computermouse")
                 tab(1, "光标", "cursorarrow")
                 tab(2, "按键与手势", "hand.tap")
+                tab(5, "键盘", "keyboard")
                 tab(3, "分应用", "square.grid.2x2")
                 tab(4, "设置与权限", "gearshape")
             }
@@ -32,6 +34,7 @@ struct Preferences: View {
                 case 0: WheelPane(s: $model.config.scroll)
                 case 1: CursorPane(c: $model.config.cursor)
                 case 2: ButtonPane(config: $model.config, number: $model.number)
+                case 5: KeyboardPane(settings: $model.config.keyboard, running: model.running, error: model.keyboardError)
                 case 3: ProfilesPane(config: $model.config, selection: $model.selectedProfile)
                 default: SystemPane(model: model)
                 }
@@ -44,12 +47,18 @@ struct Preferences: View {
                 Circle().fill(model.running ? Color.green : Color.orange).frame(width: 8, height: 8)
                 Text(model.status)
                 Spacer()
+                if !model.pointerError.isEmpty {
+                    Text(model.pointerError).font(.caption).foregroundStyle(.orange).lineLimit(2).help(model.pointerError)
+                }
+                if !model.keyboardError.isEmpty {
+                    Button("键盘改键异常") { model.tab = 5 }.foregroundStyle(.orange).help(model.keyboardError)
+                }
                 if !model.notice.isEmpty {
                     Text(model.notice).font(.caption).foregroundStyle(.orange).lineLimit(3).help(model.notice)
                 }
                 Button(model.paused ? "恢复接管" : "暂停接管") { model.togglePause() }
             }.padding(.horizontal, 6)
-        }.padding(16).frame(width: 740, height: 650)
+        }.padding(16).frame(width: Self.size.width, height: Self.size.height)
     }
 }
 
@@ -84,20 +93,34 @@ private struct WheelPane: View {
                 Toggle("接管鼠标滚轮", isOn: $s.enabled)
                 Toggle("垂直反向", isOn: $s.verticalReverse)
                 Toggle("水平反向", isOn: $s.horizontalReverse)
-                Toggle("滚动指针下的非激活窗口", isOn: $s.scrollThrough)
+                Toggle("滚动时将指针下的窗口置于前台", isOn: $s.scrollThrough)
             } footer: { Text("连续滚动事件原样通过，触控板沿用系统自然滚动设置。") }
             Section("滚动曲线") {
                 Toggle("平滑滚动", isOn: $s.smooth)
                 ScaleRow("垂直速度", s.smooth ? $s.smoothSpeed : $s.speed, 0.5...40, 0.5)
                 ScaleRow("加速度", s.smooth ? $s.smoothAcceleration : $s.acceleration, 0...2, 0.01)
-                ScaleRow("水平速度", $s.horizontalSpeed, 0.5...30, 0.5)
+                ScaleRow("水平速度", $s.horizontalSpeed, 1...50, 1)
+                if s.smooth {
+                    ScaleRow("持续时间", $s.duration, 2...60, 1, " 帧")
+                        .onChange(of: s.duration) { _, value in
+                            s.brake = min(value, s.brake)
+                            s.lpfDura = value + 2 * s.panelLpf
+                        }
+                    ScaleRow("减速点", $s.brake, 1...max(2, s.duration), 1, " 帧")
+                    ScaleRow("更多平滑", $s.panelLpf, 0...5, 1)
+                        .onChange(of: s.panelLpf) { _, value in s.lpfDura = s.duration + 2 * value }
+                }
+            }
+            Section("用滚轮调节滑块") {
+                Toggle("垂直滚动", isOn: $s.verticalSliders)
+                Toggle("水平滚动", isOn: $s.horizontalSliders)
             }
             Section("修饰键") {
                 Toggle("⇧ Shift 转为水平滚动", isOn: $s.shiftHorizontal)
                 if s.shiftHorizontal { Toggle("反向 Shift 横滚", isOn: $s.shiftReverse) }
                 Toggle("⌘ Command 加速", isOn: $s.commandBoost)
                 if s.commandBoost { ScaleRow("速度增益", $s.commandGain, 1...10, 0.01, " 倍") }
-                Toggle("⌃ Control 交给系统缩放", isOn: $s.controlPass)
+                Toggle("⌃ Control 缩放（平滑滚动或平移）", isOn: $s.controlPass)
             }
         }
     }
@@ -108,11 +131,23 @@ private struct CursorPane: View {
     var body: some View {
         Form {
             Section {
-                Toggle("自定义光标增益", isOn: $c.enabled)
-                ScaleRow("灵敏度", $c.gain, 0.25...3, 0.05, " 倍").disabled(!c.enabled)
-                ScaleRow("加速度", $c.acceleration, 0...2, 0.01).disabled(!c.enabled)
-            } footer: { Text("加速度为 0 时使用固定增益。暂停或退出后沿用系统设置。") }
+                Toggle("指针控制", isOn: $c.enabled)
+                if let speed = c.sourceResolution?.last, let acceleration = c.sourceAcceleration?.last {
+                    Toggle("沿用 BetterMouse 外接鼠标参数", isOn: $c.hardwareCalibration).disabled(!c.enabled)
+                    if c.hardwareCalibration {
+                        LabeledContent("速度", value: speed.formatted())
+                        LabeledContent("加速度", value: acceleration.formatted() + "%")
+                    }
+                }
+                if !c.hardwareCalibration {
+                    ScaleRow("灵敏度", $c.gain, 0.25...3, 0.05, " 倍").disabled(!c.enabled)
+                    ScaleRow("加速度", $c.acceleration, 0...2, 0.01).disabled(!c.enabled)
+                }
+            } footer: {
+                Text(c.hardwareCalibration ? "按外接鼠标分别校准，不叠加软件增益。暂停或正常退出时恢复接管前的参数。" : "加速度为 0 时使用固定增益。暂停或退出后沿用系统设置。")
+            }
             Section {
+                Toggle("左键点击穿透（直接点击非活动窗口中的按钮）", isOn: $c.leftClickThrough)
                 Toggle("左键防误拖", isOn: $c.leftDragLimit)
                 ScaleRow("死区", $c.leftDragDeadzone, 0...30, 1, " 点").disabled(!c.leftDragLimit)
             } footer: { Text("从按下位置移动超过死区后才开始拖动。设为 0 可关闭。") }
@@ -217,9 +252,14 @@ private struct ProfileEditor: View {
             Section(id) {
                 overridePicker("滚轮接管", $profile.scrollEnabled)
                 overridePicker("平滑滚动", $profile.smooth)
-                overridePicker("非激活窗穿透", $profile.scrollThrough)
+                overridePicker("滚动前置窗口", $profile.scrollThrough)
+                overridePicker("左键点击穿透", $profile.leftClickThrough)
             }
             Section(smooth ? "平滑滚动" : "普通滚动") {
+                if smooth {
+                    LabeledContent("持续时间 / 减速点", value: (profile.duration ?? global.duration).formatted() + " 帧 / 第 " + (profile.brake ?? global.brake).formatted() + " 帧")
+                    LabeledContent("更多平滑", value: (profile.panelLpf ?? global.panelLpf).formatted())
+                }
                 Toggle("单独设置垂直速度", isOn: Binding(
                     get: { speed.wrappedValue != nil }, set: { speed.wrappedValue = $0 ? fallback : nil }))
                 if speed.wrappedValue != nil {

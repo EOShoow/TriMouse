@@ -8,10 +8,10 @@ struct ButtonPane: View {
     var body: some View {
         VStack(spacing: 0) {
             Picker("按键", selection: $number) {
-                ForEach(Array(Set([3, 4] + config.buttons.keys)).sorted(), id: \.self) { n in
-                    Text("侧键 \(n)").tag(n)
+                ForEach(Array(Set([2, 3, 4] + config.buttons.keys)).sorted(), id: \.self) { n in
+                    Text(n == 2 ? "中键 2" : "侧键 \(n)").tag(n)
                 }
-            }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 360).padding(12)
+            }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 440).padding(12)
             let rule = Binding(get: { config.buttons[number] ?? ButtonRule() }, set: { config.buttons[number] = $0 })
             Form {
                 Section("单击") {
@@ -42,7 +42,7 @@ struct ButtonPane: View {
                             }
                         if rule.wrappedValue.moves.values.contains(where: { $0.sourceID == 36 || $0.sourceID == 37 }) {
                             HStack {
-                                Text("BetterMouse 方向与动作含义为推断").foregroundStyle(.secondary)
+                                Text("连续缩放使用触控板捏合手势").foregroundStyle(.secondary)
                                 Spacer()
                                 Button("36/37 改为音量 +/−") { rule.wrappedValue.rebindBetterMouseMoves(zoom: false) }
                                 Button("36/37 改为放大/缩小") { rule.wrappedValue.rebindBetterMouseMoves(zoom: true) }
@@ -56,7 +56,7 @@ struct ButtonPane: View {
                         }
                     }
                 } header: { Text("移动手势") } footer: {
-                    Text(rule.pan.wrappedValue ? "平移时停用方向手势。死区内松开可单击，超过死区只平移。"
+                    Text(rule.pan.wrappedValue ? "在死区内按住可触发长按。长按前越过死区只平移，停用方向手势。"
                          : "绑定长按或手势后，越过死区会取消单击与长按。达到触发距离才执行方向动作，勾选连续可重复触发。")
                 }
             }.id(number)
@@ -78,14 +78,14 @@ private struct ActionEditor: View {
                 }
                 Spacer()
                 if direction != nil {
-                    if action.kind != .none {
+                    if action.kind != .none && action.supportsClickThrough {
                         Toggle("点击穿透", isOn: $action.clickThrough).toggleStyle(.checkbox).help(throughTitle)
                     }
                     Toggle("连续", isOn: $action.multiShot).toggleStyle(.checkbox)
                 }
                 Picker("操作", selection: $action.kind) {
                     ForEach(ActionKind.allCases, id: \.self) { kind in Text(kind.title).tag(kind) }
-                }.labelsHidden().frame(width: 170)
+                }.labelsHidden().frame(width: 190)
             }
             if action.kind == .shortcut {
                 HStack {
@@ -112,7 +112,7 @@ private struct ActionEditor: View {
                     }
                 }
             }
-            if direction == nil && action.kind != .none {
+            if direction == nil && action.kind != .none && action.supportsClickThrough {
                 Toggle(throughTitle, isOn: $action.clickThrough).toggleStyle(.checkbox)
             }
         }
@@ -148,7 +148,7 @@ private extension ActionKind {
         case .zoomOut: "缩小"
         case .desktopLeft: "切换到左侧桌面"
         case .desktopRight: "切换到右侧桌面"
-        case .missionControl: "调度中心"
+        case .missionControl: "调度中心（四指上滑）"
         }
     }
 }

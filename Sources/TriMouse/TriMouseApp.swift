@@ -51,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(row)
         }
         entry("TriMouse · " + model.status, nil)
+        if !model.keyboardError.isEmpty { entry("键盘改键异常 · " + model.keyboardError, nil) }
+        if !model.pointerError.isEmpty { entry("鼠标校准异常 · " + model.pointerError, nil) }
         entry(model.paused ? "恢复接管" : "暂停接管", #selector(pause))
         menu.addItem(.separator())
         entry("设置…", #selector(openSettings), ",")
@@ -64,7 +66,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openSettings() {
         if window == nil {
             model.tab = model.running ? 0 : 4
-            let rect = NSRect(x: 0, y: 0, width: 740, height: 650)
+            let rect = NSRect(origin: .zero, size: Preferences.size)
             let w = NSWindow(
                 contentRect: rect,
                 styleMask: [.titled, .closable, .miniaturizable],
@@ -85,6 +87,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window?.makeKeyAndOrderFront(nil)
         window?.orderFrontRegardless()
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if model.stop() { return .terminateNow }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "尚未确认输入设备设置已还原"
+        alert.informativeText = [model.keyboardError, model.pointerError, "继续等待会保持暂停并自动重试。现在退出可能留下临时设置。"].filter { !$0.isEmpty }.joined(separator: "\n")
+        alert.addButton(withTitle: "保持暂停并重试")
+        alert.addButton(withTitle: "仍然退出")
+        return alert.runModal() == .alertSecondButtonReturn ? .terminateNow : .terminateCancel
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         model.stop()

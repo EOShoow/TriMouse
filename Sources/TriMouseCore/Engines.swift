@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import IOKit.hid
 
 extension Double {
     func limited(_ range: ClosedRange<Double>) -> Double { min(range.upperBound, max(range.lowerBound, self)) }
@@ -7,6 +8,7 @@ extension Double {
 
 public struct ScrollEngine {
     public struct Output {
+        // 普通滚动以行为单位，平滑滚动以每个 1/60 秒基准帧的像素数为单位。
         public let delta: CGPoint
         public let flags: CGEventFlags
         public let smooth: Bool
@@ -17,13 +19,17 @@ public struct ScrollEngine {
     // nil 表示放行原事件，包含所有连续设备和系统缩放事件。
     public func process(delta: CGPoint, continuous: Bool, flags: CGEventFlags,
                         inactive: Bool, settings s: ScrollSettings, interval: TimeInterval? = nil) -> Output? {
-        guard !continuous, s.enabled, !inactive || s.scrollThrough,
+        guard !continuous, s.enabled,
               !(s.controlPass && flags.contains(.maskControl)), delta != .zero else { return nil }
         var flags = flags
         let shift = s.shiftHorizontal && flags.contains(.maskShift) && delta.y != 0
         let boost = s.commandBoost && flags.contains(.maskCommand)
-        if shift { flags.remove(.maskShift) }
-        if boost { flags.remove(.maskCommand) }
+        if shift {
+            flags.subtract([.maskShift, CGEventFlags(rawValue: UInt64(NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK))])
+        }
+        if boost {
+            flags.subtract([.maskCommand, CGEventFlags(rawValue: UInt64(NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK))])
+        }
         let speed = s.smooth ? s.smoothSpeed : s.speed
         let acc = s.smooth ? s.smoothAcceleration : s.acceleration
         let gain = boost ? s.commandGain.limited(0.1...20) : 1
@@ -31,12 +37,15 @@ public struct ScrollEngine {
             // 对每格只发一个单位的滚轮，转动越密集，速度越快。
             let cadence = interval.map { (0.12 / max(0.015, $0) - 1).limited(0...7) } ?? 0
             let extra = max(cadence, abs(raw) - 1)
-            return (raw * scale.limited(0.01...20) * gain * (1 + acc.limited(0...4) * min(extra, 10)))
+            return (raw * scale.limited(0.01...100) * gain * (1 + acc.limited(0...4) * min(extra, 10)))
                 .limited(-1000...1000)
         }
-        let horizontal = delta.x + (shift ? delta.y * (s.shiftReverse ? -1 : 1) : 0)
-        let x = curve(horizontal, s.horizontalSpeed / 5) * (s.horizontalReverse ? -1 : 1)
-        let y = shift ? 0 : curve(delta.y, speed / (s.smooth ? 10 : 3)) * (s.verticalReverse ? -1 : 1)
+        // 水平滚轮的速度和方向仅作用于物理横滚。Shift 使用独立方向。
+        let horizontalGain = (s.horizontalSpeed / 5).limited(0.2...10)
+        let horizontal = curve(delta.x, horizontalGain * (s.smooth ? 10 : 1))
+        let vertical = curve(delta.y, speed)
+        let x = horizontal * (s.horizontalReverse ? -1 : 1) + (shift ? vertical * (s.shiftReverse ? -1 : 1) : 0)
+        let y = shift ? 0 : vertical * (s.verticalReverse ? -1 : 1)
         return Output(delta: CGPoint(x: x, y: y), flags: flags, smooth: s.smooth, forwardToWindow: inactive)
     }
 }
@@ -82,6 +91,7 @@ public struct CursorEngine {
 public struct ButtonGestureEngine {
     public enum Effect: Equatable {
         case perform(BindingAction)
+        case magnify(Double)
         case pan(CGPoint)
         case inertia(CGPoint)
     }
@@ -97,6 +107,8 @@ public struct ButtonGestureEngine {
         var phase: Phase = .pending
         var lastPan = CGPoint.zero
         var fired = Set<Direction>()
+        // 锁定首次触发的轴，反向移动时捏合方向随之反转。
+        var zoomAxis: (horizontal: Bool, sign: Double)?
     }
     private var presses: [Int: Press] = [:]
     public init() {}
@@ -146,8 +158,22 @@ public struct ButtonGestureEngine {
             s.lastTime = time
             return [.pan(s.lastPan)]
         }
+        if let axis = s.zoomAxis {
+            s.anchor = point
+            let change = axis.sign * (axis.horizontal ? dx : dy) / 500
+            return change == 0 ? [] : [.magnify(change)]
+        }
         guard max(abs(dx), abs(dy)) >= s.threshold else { return [] }
         let direction: Direction = abs(dx) > abs(dy) ? (dx > 0 ? .right : .left) : (dy > 0 ? .down : .up)
+        if let a = s.rule.moves[direction.rawValue], a.multiShot, a.kind == .zoomIn || a.kind == .zoomOut {
+            guard max(abs(dx), abs(dy)) > s.threshold else { return [] }
+            let horizontal = direction == .right || direction == .left
+            let sign = a.kind == .zoomIn ? 1.0 : -1.0
+            s.zoomAxis = (horizontal, sign * ((horizontal ? dx : dy) > 0 ? 1 : -1))
+            s.anchor = point
+            // 首次合并报告可能已跨过几十点，保留越过阈值的那部分。
+            return [.magnify(sign * max(1, max(abs(dx), abs(dy)) - s.threshold) / 500)]
+        }
         s.anchor = point
         var effects: [Effect] = []
         if let action = s.rule.moves[direction.rawValue], action.kind != .none,

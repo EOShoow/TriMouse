@@ -10,6 +10,8 @@ final class AppModel: ObservableObject {
         didSet {
             guard initialized else { return }
             tap.config = config
+            if oldValue.keyboard != config.keyboard { syncKeyboard() }
+            if oldValue.cursor != config.cursor { syncPointer() }
             do {
                 try store.save(config)
                 notice = ""
@@ -27,9 +29,17 @@ final class AppModel: ObservableObject {
     @Published var login = false
     @Published var loginApproval = false
     @Published var notice = ""
+    @Published private(set) var keyboardError = ""
+    @Published private(set) var pointerError = ""
+    private let pointer = PointerCalibration()
+    private let remapper: KeyboardRemapper
     private var initialized = false
     private let tap = MouseEventTap()
     let store = ConfigStore()
+
+    init(remapper: KeyboardRemapper = KeyboardRemapper()) {
+        self.remapper = remapper
+    }
 
     var status: String {
         if paused { return "已暂停" }
@@ -58,6 +68,8 @@ final class AppModel: ObservableObject {
         if paused || !accessibility || !initialized { tap.stop() }
         else if !tap.running { _ = tap.start() }
         running = tap.running
+        syncKeyboard()
+        syncPointer()
         let state = SMAppService.mainApp.status
         loginApproval = state == .requiresApproval
         login = state == .enabled || loginApproval
@@ -72,7 +84,32 @@ final class AppModel: ObservableObject {
         paused.toggle()
         refresh()
     }
-    func stop() { tap.stop() }
+    private func syncPointer() {
+        do {
+            if initialized && !paused && running { try pointer.update(config.cursor) }
+            else { try pointer.restore() }
+            if !pointerError.isEmpty { pointerError = "" }
+        } catch { pointerError = error.localizedDescription }
+    }
+
+    private func syncKeyboard() {
+        do {
+            if initialized && !paused && running { try remapper.update(config.keyboard) }
+            else { try remapper.restore() }
+            if !keyboardError.isEmpty { keyboardError = "" }
+        } catch { keyboardError = error.localizedDescription }
+    }
+
+    // 退出确认期间定时刷新仍可能执行，先暂停，确保不会重新接管。
+    @discardableResult
+    func stop() -> Bool {
+        paused = true
+        tap.stop()
+        running = false
+        syncKeyboard()
+        syncPointer()
+        return keyboardError.isEmpty && pointerError.isEmpty
+    }
 
     func setLogin(_ enabled: Bool) {
         do {
@@ -116,7 +153,7 @@ final class AppModel: ObservableObject {
             return
         }
         if confirm("导入 BetterMouse 配置？",
-            "将替换 TriMouse 的全局设置和 \(imported.profiles.count) 条应用规则。BetterMouse 文件保持原样。\n\n" + details, "导入") {
+            "将替换 TriMouse 的全局设置、键盘改键和 \(imported.profiles.count) 条应用规则。BetterMouse 文件保持原样。\n\n" + details, "导入") {
             replace(imported)
         }
     }

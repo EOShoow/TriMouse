@@ -17,11 +17,22 @@ public struct ScrollSettings: Codable, Equatable, Sendable {
     public var commandBoost = true
     public var commandGain = 3.16
     public var controlPass = true
+    public var duration = 8.0
+    public var brake = 6.0
+    public var panelLpf = 0.0
+    public var lpfDura = 8.0
+    public var controlReverse = false
+    public var verticalSliders = false
+    public var horizontalSliders = false
+    public var verticalSliderReverse = false
+    public var horizontalSliderReverse = false
     public init() {}
 }
 
 public struct CursorSettings: Codable, Equatable, Sendable {
     public var enabled = false
+    public var hardwareCalibration = false
+    public var leftClickThrough = false
     public var gain = 1.0
     public var acceleration = 0.0
     public var leftDragLimit = true
@@ -76,6 +87,20 @@ public struct BindingAction: Codable, Equatable, Sendable {
         if (123...126).contains(key) { result.formUnion([.maskNumericPad, .maskSecondaryFn]) }
         return result
     }
+
+    public var supportsClickThrough: Bool { desktopKey == nil && kind != .missionControl }
+
+    // 旧版 JSON 与 BetterMouse 保存为快捷键。带其他修饰键的组合仍按普通快捷键处理。
+    var desktopKey: CGKeyCode? {
+        switch kind {
+        case .desktopLeft: return 123
+        case .desktopRight: return 124
+        case .shortcut where keyCode == 123 || keyCode == 124:
+            let normalized = Self.shortcutFlags(CGEventFlags(rawValue: flags), for: keyCode)
+            return normalized == Self.shortcutFlags(.maskControl, for: keyCode) ? keyCode : nil
+        default: return nil
+        }
+    }
 }
 
 public struct ButtonRule: Codable, Equatable, Sendable {
@@ -102,6 +127,7 @@ public struct ButtonRule: Codable, Equatable, Sendable {
 }
 
 public struct AppProfile: Codable, Equatable, Sendable {
+    public var leftClickThrough: Bool?
     public var scrollEnabled: Bool?
     public var smooth: Bool?
     public var speed: Double?
@@ -115,16 +141,66 @@ public struct AppProfile: Codable, Equatable, Sendable {
     public var shiftHorizontal: Bool?
     public var shiftReverse: Bool?
     public var controlPass: Bool?
+    public var duration: Double?
+    public var brake: Double?
+    public var panelLpf: Double?
+    public var lpfDura: Double?
+    public var controlReverse: Bool?
+    public var verticalSliders: Bool?
+    public var horizontalSliders: Bool?
+    public var verticalSliderReverse: Bool?
+    public var horizontalSliderReverse: Bool?
     public var commandBoost: Bool?
     public var commandGain: Double?
     public var buttons: [Int: ButtonRule]?
     public init() {}
 }
 
+public struct KeyMapping: Codable, Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public var enabled: Bool
+    public var srcUsage: UInt64
+    public var dstUsage: UInt64
+    public var bidirectional: Bool
+    public var deviceProduct: String?
+
+    public init(id: UUID = UUID(), enabled: Bool = true, srcUsage: UInt64, dstUsage: UInt64, bidirectional: Bool = false,
+                deviceProduct: String? = nil) {
+        self.id = id
+        self.enabled = enabled
+        self.srcUsage = srcUsage
+        self.dstUsage = dstUsage
+        self.bidirectional = bidirectional
+        self.deviceProduct = deviceProduct
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(id: fields.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
+                      enabled: fields.decodeIfPresent(Bool.self, forKey: .enabled) ?? true,
+                      srcUsage: fields.decode(UInt64.self, forKey: .srcUsage),
+                      dstUsage: fields.decode(UInt64.self, forKey: .dstUsage),
+                      bidirectional: fields.decodeIfPresent(Bool.self, forKey: .bidirectional) ?? false,
+                      deviceProduct: fields.decodeIfPresent(String.self, forKey: .deviceProduct))
+    }
+}
+
+public struct KeyboardSettings: Codable, Equatable, Sendable {
+    public var enabled: Bool
+    public var shortcuts: [Int: BindingAction] = [:]
+    public var shortcutsEnabled = true
+    public var mappings: [KeyMapping]
+    public init(enabled: Bool = false, mappings: [KeyMapping] = []) {
+        self.enabled = enabled
+        self.mappings = mappings
+    }
+}
+
 public struct TriMouseConfig: Codable, Equatable, Sendable {
     public var version = 1
     public var scroll = ScrollSettings()
     public var cursor = CursorSettings()
+    public var keyboard = KeyboardSettings()
     public var longPressPeriod = 0.2
     public var gestureDeadzone = 5.0
     public var gestureThreshold = 32.0
@@ -134,9 +210,9 @@ public struct TriMouseConfig: Codable, Equatable, Sendable {
 
     public init() {
         var third = ButtonRule(), fourth = ButtonRule()
-        third.click = BindingAction(.shortcut, keyCode: 124, flags: CGEventFlags.maskControl.rawValue)
+        third.click = BindingAction(.desktopRight)
         third.longPress = BindingAction(.launchApp, app: "ChatGPT")
-        fourth.click = BindingAction(.shortcut, keyCode: 123, flags: CGEventFlags.maskControl.rawValue)
+        fourth.click = BindingAction(.desktopLeft)
         buttons = [3: third, 4: fourth]
     }
 }
@@ -161,7 +237,17 @@ public enum PerAppProfileResolver {
         s.controlPass = p.controlPass ?? s.controlPass
         s.commandBoost = p.commandBoost ?? s.commandBoost
         s.commandGain = p.commandGain ?? s.commandGain
+        s.duration = p.duration ?? s.duration
+        s.brake = p.brake ?? s.brake
+        s.panelLpf = p.panelLpf ?? s.panelLpf
+        s.lpfDura = p.lpfDura ?? s.lpfDura
+        s.controlReverse = p.controlReverse ?? s.controlReverse
+        s.verticalSliders = p.verticalSliders ?? s.verticalSliders
+        s.horizontalSliders = p.horizontalSliders ?? s.horizontalSliders
+        s.verticalSliderReverse = p.verticalSliderReverse ?? s.verticalSliderReverse
+        s.horizontalSliderReverse = p.horizontalSliderReverse ?? s.horizontalSliderReverse
         result.scroll = s
+        result.cursor.leftClickThrough = p.leftClickThrough ?? result.cursor.leftClickThrough
         result.buttons = p.buttons ?? config.buttons
         return result
     }
@@ -221,7 +307,7 @@ public struct ConfigStore {
             }
             return map
         }
-        for key in ["scroll", "cursor"] {
+        for key in ["scroll", "cursor", "keyboard"] {
             if let fields = input[key] as? Object, let base = defaults[key] as? Object {
                 input[key] = base.merging(fields) { _, new in new }
             }
@@ -237,6 +323,8 @@ public struct ConfigStore {
         let merged = defaults.merging(input) { _, new in new }
         let config = try JSONDecoder().decode(TriMouseConfig.self, from: JSONSerialization.data(withJSONObject: merged))
         guard config.version == 1 else { throw StoreError.version }
+        let ids = config.keyboard.mappings.map(\.id)
+        guard Set(ids).count == ids.count else { throw StoreError.invalid }
         return config
     }
 
@@ -253,5 +341,26 @@ public struct ConfigStore {
         let config = TriMouseConfig()
         try save(config)
         return config
+    }
+}
+
+public enum KeyboardKey {
+    public static let home: UInt64 = 0x70000004A
+    public static let rightControl: UInt64 = 0x7000000E4
+    public static let rightOption: UInt64 = 0x7000000E6
+    private static let keys: [(UInt64, String)] = [
+        (home, "Home"), (0x70000004D, "End"), (0x70000004B, "Page Up"), (0x70000004E, "Page Down"),
+        (0x70000004C, "Forward Delete"), (0x70000002A, "Backspace"), (0x700000039, "Caps Lock"),
+        (0x7000000E0, "左 Control"), (rightControl, "右 Control"),
+        (0x7000000E1, "左 Shift"), (0x7000000E5, "右 Shift"),
+        (0x7000000E2, "左 Option (Alt)"), (rightOption, "右 Option (Alt)"),
+        (0x7000000E3, "左 Command"), (0x7000000E7, "右 Command"),
+        (0x700000029, "Escape"), (0x700000028, "Return"), (0x700000058, "数字键盘 Enter"),
+        (0x70000002B, "Tab"), (0x70000002C, "空格")
+    ]
+    public static let usages = keys.map(\.0)
+    public static func hex(_ usage: UInt64) -> String { "0x" + String(usage, radix: 16, uppercase: true) }
+    public static func label(_ usage: UInt64) -> String {
+        keys.first { $0.0 == usage }?.1 ?? hex(usage)
     }
 }
