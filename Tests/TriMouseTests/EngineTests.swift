@@ -1,0 +1,192 @@
+import Testing
+import Foundation
+import CoreGraphics
+@testable import TriMouseCore
+
+final class ScrollTests {
+    let engine = ScrollEngine()
+    let delta = CGPoint(x: 0, y: 1)
+    func process(_ flags: CGEventFlags = [], continuous: Bool = false, inactive: Bool = false,
+                 settings: ScrollSettings = .init()) -> ScrollEngine.Output? {
+        engine.process(delta: delta, continuous: continuous, flags: flags, inactive: inactive, settings: settings)
+    }
+
+    @Test func testCGEventFieldsWithoutPosting() throws {
+        let event = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line,
+                                        wheelCount: 2, wheel1: 1, wheel2: 0, wheel3: 0))
+        let output = try #require(process(.maskCommand))
+        output.apply(to: event)
+        #expect(event.getIntegerValueField(.scrollWheelEventDeltaAxis1) == -3)
+        #expect(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == -32)
+        #expect(abs(event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) + 3.16) < 0.0001)
+        #expect(!event.flags.contains(.maskCommand))
+        try #require(process(.maskShift)).apply(to: event)
+        #expect(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 0)
+        #expect(event.getIntegerValueField(.scrollWheelEventDeltaAxis2) == 1)
+    }
+
+    @Test func testSingleNotchCadence() throws {
+        let fast = try #require(engine.process(delta: delta, continuous: false, flags: [],
+                                      inactive: false, settings: .init(), interval: 0.02))
+        #expect(fast.delta.y < -1)
+        let slow = try #require(engine.process(delta: delta, continuous: false, flags: [],
+                                      inactive: false, settings: .init(), interval: 1))
+        #expect(slow.delta.y == -1)
+    }
+
+    @Test func testContinuousAlwaysPasses() {
+        #expect(process([.maskShift, .maskCommand], continuous: true, inactive: true) == nil)
+    }
+    @Test func testVerticalReverse() {
+        #expect(process()?.delta.y == -1)
+        #expect(!process()!.smooth)
+    }
+    @Test func testShiftUsesHorizontalAxisAndRemovesShift() {
+        let event = process([.maskShift, .maskAlternate])
+        #expect(event?.delta == CGPoint(x: 1, y: 0))
+        #expect(event?.flags == .maskAlternate)
+        var settings = ScrollSettings()
+        settings.horizontalReverse = true
+        #expect(process(.maskShift, settings: settings)?.delta.x == -1)
+    }
+    @Test func testCommandGain() {
+        #expect(process(.maskCommand)?.delta.y == -3.16)
+        #expect(process(.maskCommand)?.flags == [])
+    }
+    @Test func testControlPassBeatsModifiers() {
+        #expect(process([.maskControl, .maskCommand, .maskShift]) == nil)
+    }
+    @Test func testInactiveWindow() {
+        #expect(process(inactive: true)?.forwardToWindow == true)
+        var s = ScrollSettings()
+        s.scrollThrough = false
+        #expect(process(inactive: true, settings: s) == nil)
+        #expect(process(settings: s) != nil)
+    }
+    @Test func testCurveAndSmoothing() {
+        var s = ScrollSettings()
+        s.smooth = true
+        s.smoothSpeed = 20
+        s.smoothAcceleration = 0.5
+        let output = engine.process(delta: CGPoint(x: 0, y: 2), continuous: false, flags: [], inactive: false, settings: s)
+        #expect(output?.delta.y == -6)
+        #expect(output?.smooth == true)
+    }
+    @Test func testUnderPointerPrecedesFrontmostAndDisablesScroll() {
+        var c = TriMouseConfig()
+        c.profiles["spot", default: AppProfile()].scrollEnabled = false
+        c.profiles["screen", default: AppProfile()].smooth = true
+        let blocked = PerAppProfileResolver.resolve(c, underPointer: "spot", frontmost: "screen")
+        #expect(process(settings: blocked.scroll) == nil)
+        let front = PerAppProfileResolver.resolve(c, underPointer: nil, frontmost: "screen")
+        #expect(front.scroll.smooth)
+        #expect(front.scroll.verticalReverse)
+        #expect(PerAppProfileResolver.resolve(c, underPointer: "other", frontmost: "screen") == c)
+    }
+    @Test func testDampingStopsAndReverses() {
+        var d = ScrollDamping()
+        d.feed(CGPoint(x: 40, y: -12))
+        var sum = CGPoint.zero
+        for _ in 0..<100 {
+            let frame = d.frame()
+            sum.x += frame.x
+            sum.y += frame.y
+        }
+        #expect(sum == CGPoint(x: 40, y: -12))
+        #expect(!d.active)
+        d.feed(CGPoint(x: 0, y: 55))
+        d.feed(CGPoint(x: 0, y: -0.5))
+        #expect(d.frame().y == -1)
+        #expect(!d.active)
+    }
+}
+
+final class GestureTests {
+    var engine = ButtonGestureEngine()
+    var config = TriMouseConfig()
+    func press(_ n: Int) {
+        #expect((engine.down(n, at: .zero, time: 0, config: config)) == true)
+    }
+
+    @Test func testClickAndUnbound() {
+        #expect((!engine.down(5, at: .zero, time: 0, config: config)) == true)
+        press(3)
+        #expect(engine.up(3, time: 0.19) == [.perform(.init(.shortcut, keyCode: 124, flags: CGEventFlags.maskControl.rawValue))])
+        #expect(engine.up(3, time: 0.2).isEmpty)
+    }
+    @Test func testClickThroughForAdditionalButton() {
+        let action = BindingAction(.mute, clickThrough: true)
+        config.buttons[6, default: ButtonRule()].click = action
+        press(6)
+        #expect(engine.up(6, time: 0.1) == [.replayClick, .perform(action)])
+    }
+    @Test func testLongPressOnlyOnce() {
+        press(3)
+        #expect(engine.tick(3, time: 0.19).isEmpty)
+        #expect(engine.tick(3, time: 0.2) == [.perform(.init(.launchApp, app: "ChatGPT"))])
+        #expect(engine.tick(3, time: 0.21).isEmpty)
+        #expect(engine.up(3, time: 1).isEmpty)
+    }
+    @Test func testLongPressOnReleaseWhenTimerDelayed() {
+        press(3)
+        #expect(engine.up(3, time: 0.3) == [.perform(config.buttons[3]!.longPress)])
+    }
+    @Test func testFourDirectionsAndRepeat() {
+        let cases: [(Direction, CGPoint)] = [(.up, .init(x: 0, y: -40)), (.down, .init(x: 0, y: 40)),
+            (.left, .init(x: -40, y: 0)), (.right, .init(x: 40, y: 0))]
+        for (index, pair) in cases.enumerated() {
+            let action = BindingAction(.shortcut, keyCode: UInt16(index), multiShot: true)
+            config.buttons[3]?.moves[pair.0.rawValue] = action
+            press(3)
+            #expect(engine.drag(3, to: pair.1, time: 0.1) == [.perform(action)])
+            let next = CGPoint(x: 2 * pair.1.x, y: 2 * pair.1.y)
+            #expect(engine.drag(3, to: next, time: 0.3) == [.perform(action)])
+            #expect(engine.up(3, time: 0.4).isEmpty)
+        }
+    }
+    @Test func testSingleShotSuppressesLongPressAndClick() {
+        config.buttons[3]?.moves["right"] = .init(.zoomIn)
+        press(3)
+        #expect(engine.drag(3, to: .init(x: 50, y: 1), time: 0.1) == [.perform(.init(.zoomIn))])
+        #expect(engine.drag(3, to: .init(x: 100, y: 2), time: 0.15).isEmpty)
+        #expect(engine.tick(3, time: 1).isEmpty)
+        #expect(engine.up(3, time: 1.1).isEmpty)
+    }
+    @Test func testButtonFourWithinDeadzoneClicks() {
+        press(4)
+        #expect(engine.drag(4, to: CGPoint(x: 3, y: 4), time: 0.1).isEmpty)
+        #expect(engine.up(4, time: 0.4) == [.perform(.init(.shortcut, keyCode: 123, flags: CGEventFlags.maskControl.rawValue))])
+    }
+    @Test func testPanSuppressesClickAndProducesMomentum() {
+        press(4)
+        #expect(engine.drag(4, to: .init(x: 9, y: 2), time: 0.1) == [.pan(.init(x: -9, y: 2))])
+        #expect(engine.up(4, time: 0.12) == [.inertia(.init(x: -27, y: 6))])
+    }
+    @Test func testInvertedPanWithoutMomentum() {
+        config.buttons[4]?.panInvert = true
+        config.buttons[4]?.panInertia = false
+        press(4)
+        #expect(engine.drag(4, to: .init(x: 10, y: 6), time: 0.1) == [.pan(.init(x: 10, y: -6))])
+        #expect(engine.up(4, time: 0.11).isEmpty)
+    }
+}
+
+final class CursorTests {
+    @Test func testDragDeadzoneReleasesPermanently() {
+        var engine = CursorEngine()
+        engine.leftDown(at: .zero)
+        #expect((engine.suppressDrag(at: .init(x: 1, y: 1), deadzone: 4)) == true)
+        #expect((!engine.suppressDrag(at: .init(x: 4, y: 1), deadzone: 4)) == true)
+        #expect((!engine.suppressDrag(at: .zero, deadzone: 4)) == true)
+    }
+    @Test func testFractionalGainAndDisable() {
+        var engine = CursorEngine(), settings = CursorSettings()
+        settings.enabled = true
+        settings.gain = 0.5
+        let p = CGPoint(x: 1, y: 0)
+        let first = engine.scaled(p, settings: settings)
+        #expect(first.x + engine.scaled(p, settings: settings).x == 1)
+        settings.enabled = false
+        #expect(engine.scaled(p, settings: settings) == p)
+    }
+}

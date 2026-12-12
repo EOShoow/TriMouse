@@ -1,0 +1,148 @@
+import AppKit
+import SwiftUI
+import ServiceManagement
+import TriMouseCore
+import UniformTypeIdentifiers
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var config = TriMouseConfig() {
+        didSet {
+            guard initialized else { return }
+            tap.config = config
+            do {
+                try store.save(config)
+                notice = ""
+            } catch { notice = "保存失败，当前更改仅本次有效。\(error.localizedDescription)" }
+        }
+    }
+    @Published var tab = 0
+    @Published var number = 3
+    @Published var selectedProfile: String?
+    @Published var paused = false
+    @Published var accessibility = false
+    @Published var monitoring = false
+    @Published var running = false
+    @Published var parallelApps: [String] = []
+    @Published var login = false
+    @Published var loginApproval = false
+    @Published var notice = ""
+    private var initialized = false
+    private let tap = MouseEventTap()
+    let store = ConfigStore()
+
+    var status: String {
+        if paused { return "已暂停" }
+        if !accessibility { return "缺少辅助功能权限" }
+        return running ? "运行中" : "事件接管未启用"
+    }
+
+    func start() {
+        do {
+            config = try store.load()
+            if !FileManager.default.fileExists(atPath: store.url.path) { try store.save(config) }
+        } catch {
+            notice = "配置读取失败，已暂停。请先备份原文件，再导入或重置。\(error.localizedDescription)"
+            paused = true
+            refresh()
+            return
+        }
+        initialized = true
+        tap.config = config
+        refresh()
+    }
+
+    func refresh() {
+        accessibility = AXIsProcessTrusted()
+        monitoring = CGPreflightListenEventAccess()
+        if paused || !accessibility || !initialized { tap.stop() }
+        else if !tap.running { _ = tap.start() }
+        running = tap.running
+        let state = SMAppService.mainApp.status
+        loginApproval = state == .requiresApproval
+        login = state == .enabled || loginApproval
+        let apps = NSWorkspace.shared.runningApplications
+        parallelApps = ["BetterMouse", "MiddleClick", "Hammerspoon"].filter { name in
+            apps.contains { $0.localizedName == name || $0.bundleIdentifier?.lowercased().hasSuffix("." + name.lowercased()) == true }
+        }
+    }
+
+    func togglePause() {
+        guard initialized else { return }
+        paused.toggle()
+        refresh()
+    }
+    func stop() { tap.stop() }
+
+    func setLogin(_ enabled: Bool) {
+        do {
+            if enabled { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+        } catch { notice = "登录项更改失败。\(error.localizedDescription)" }
+        refresh()
+    }
+
+    func privacy(_ section: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + section) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func confirm(_ title: String, _ text: String, _ label: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.addButton(withTitle: label)
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func replace(_ value: TriMouseConfig) {
+        initialized = true
+        config = value
+        refresh()
+    }
+
+    func importBetterMouse() {
+        let report = BetterMouseImporter.read()
+        let details = report.diagnostics.joined(separator: "\n")
+        guard let imported = report.config else {
+            let alert = NSAlert()
+            alert.messageText = "未导入 BetterMouse 配置"
+            alert.informativeText = details
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return
+        }
+        if confirm("导入 BetterMouse 配置？",
+            "将替换 TriMouse 的全局设置和 \(imported.profiles.count) 条应用规则。BetterMouse 文件保持原样。\n\n" + details, "导入") {
+            replace(imported)
+        }
+    }
+
+    func importJSON() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let value = try store.read(from: url)
+            if confirm("导入 JSON？", "当前所有设置将被替换。", "导入") { replace(value) }
+        } catch { notice = "导入失败。\(error.localizedDescription)" }
+    }
+
+    func exportJSON() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "TriMouse.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try store.save(config, to: url) }
+        catch { notice = "导出失败。\(error.localizedDescription)" }
+    }
+
+    func reset() {
+        if confirm("恢复默认配置？", "已添加的应用规则和自定义操作将被清除。", "恢复默认") {
+            replace(TriMouseConfig())
+        }
+    }
+}

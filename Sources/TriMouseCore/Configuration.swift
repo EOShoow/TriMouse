@@ -1,0 +1,230 @@
+import Foundation
+import CoreGraphics
+
+public struct ScrollSettings: Codable, Equatable, Sendable {
+    public var enabled = true
+    public var verticalReverse = true
+    public var horizontalReverse = false
+    public var scrollThrough = true
+    public var smooth = false
+    public var speed = 3.0
+    public var acceleration = 0.08
+    public var smoothSpeed = 10.0
+    public var smoothAcceleration = 0.18
+    public var horizontalSpeed = 5.0
+    public var shiftHorizontal = true
+    public var shiftReverse = false
+    public var commandBoost = true
+    public var commandGain = 3.16
+    public var controlPass = true
+    public init() {}
+}
+
+public struct CursorSettings: Codable, Equatable, Sendable {
+    public var enabled = false
+    public var gain = 1.0
+    public var acceleration = 0.0
+    public var leftDragLimit = true
+    public var leftDragDeadzone = 0.0
+    public var sourceResolution: [Double]?
+    public var sourceAcceleration: [Double]?
+    public init() {}
+}
+
+public enum Direction: String, Codable, CaseIterable, Sendable {
+    case up, down, left, right
+}
+
+public enum ActionKind: String, Codable, CaseIterable, Sendable {
+    case none, shortcut, launchApp, volumeUp, volumeDown, mute, zoomIn, zoomOut
+    case desktopLeft, desktopRight, missionControl
+}
+
+public struct BindingAction: Codable, Equatable, Sendable {
+    public var kind: ActionKind
+    public var keyCode: CGKeyCode
+    public var flags: UInt64
+    public var app: String
+    public var clickThrough: Bool
+    public var multiShot: Bool
+    public var sourceID: Int?
+    public init(_ kind: ActionKind = .none, keyCode: CGKeyCode = 0,
+                flags: UInt64 = 0, app: String = "", clickThrough: Bool = false,
+                multiShot: Bool = false, sourceID: Int? = nil) {
+        self.kind = kind
+        self.keyCode = keyCode
+        self.flags = flags
+        self.app = app
+        self.clickThrough = clickThrough
+        self.multiShot = multiShot
+        self.sourceID = sourceID
+    }
+}
+
+public struct ButtonRule: Codable, Equatable, Sendable {
+    public var click = BindingAction()
+    public var longPress = BindingAction()
+    public var moves: [String: BindingAction] = [:]
+    public var pan = false
+    public var panInertia = true
+    public var panInvert = false
+    public init() {}
+    public var active: Bool {
+        pan || click.kind != .none || longPress.kind != .none || moves.values.contains { $0.kind != .none }
+    }
+}
+
+public struct AppProfile: Codable, Equatable, Sendable {
+    public var scrollEnabled: Bool?
+    public var smooth: Bool?
+    public var speed: Double?
+    public var smoothSpeed: Double?
+    public var acceleration: Double?
+    public var smoothAcceleration: Double?
+    public var horizontalSpeed: Double?
+    public var verticalReverse: Bool?
+    public var horizontalReverse: Bool?
+    public var scrollThrough: Bool?
+    public var shiftHorizontal: Bool?
+    public var shiftReverse: Bool?
+    public var controlPass: Bool?
+    public var commandBoost: Bool?
+    public var commandGain: Double?
+    public var buttons: [Int: ButtonRule]?
+    public init() {}
+}
+
+public struct TriMouseConfig: Codable, Equatable, Sendable {
+    public var version = 1
+    public var scroll = ScrollSettings()
+    public var cursor = CursorSettings()
+    public var longPressPeriod = 0.2
+    public var gestureThreshold = 32.0
+    public var panDeadzone = 5.0
+    public var buttons: [Int: ButtonRule] = [:]
+    public var profiles: [String: AppProfile] = [:]
+
+    public init() {
+        var third = ButtonRule(), fourth = ButtonRule()
+        third.click = BindingAction(.shortcut, keyCode: 124, flags: CGEventFlags.maskControl.rawValue)
+        third.longPress = BindingAction(.launchApp, app: "ChatGPT")
+        fourth.click = BindingAction(.shortcut, keyCode: 123, flags: CGEventFlags.maskControl.rawValue)
+        fourth.pan = true
+        buttons = [3: third, 4: fourth]
+    }
+}
+
+public enum PerAppProfileResolver {
+    public static func resolve(_ config: TriMouseConfig, underPointer: String?, frontmost: String?) -> TriMouseConfig {
+        guard let id = underPointer ?? frontmost, let p = config.profiles[id] else { return config }
+        var result = config
+        var s = config.scroll
+        s.enabled = p.scrollEnabled ?? s.enabled
+        s.smooth = p.smooth ?? s.smooth
+        s.speed = p.speed ?? s.speed
+        s.smoothSpeed = p.smoothSpeed ?? s.smoothSpeed
+        s.acceleration = p.acceleration ?? s.acceleration
+        s.smoothAcceleration = p.smoothAcceleration ?? s.smoothAcceleration
+        s.horizontalSpeed = p.horizontalSpeed ?? s.horizontalSpeed
+        s.verticalReverse = p.verticalReverse ?? s.verticalReverse
+        s.horizontalReverse = p.horizontalReverse ?? s.horizontalReverse
+        s.scrollThrough = p.scrollThrough ?? s.scrollThrough
+        s.shiftHorizontal = p.shiftHorizontal ?? s.shiftHorizontal
+        s.shiftReverse = p.shiftReverse ?? s.shiftReverse
+        s.controlPass = p.controlPass ?? s.controlPass
+        s.commandBoost = p.commandBoost ?? s.commandBoost
+        s.commandGain = p.commandGain ?? s.commandGain
+        result.scroll = s
+        result.buttons = p.buttons ?? config.buttons
+        return result
+    }
+}
+
+public struct ConfigStore {
+    public static var standardURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/TriMouse/config.json")
+    }
+    public let url: URL
+    public init(url: URL = standardURL) { self.url = url }
+
+    public enum StoreError: LocalizedError {
+        case invalid, version
+        public var errorDescription: String? {
+            self == .invalid ? "配置格式错误，请检查 JSON 对象和字段类型。" : "配置版本不受支持，请使用版本 1。"
+        }
+    }
+
+    public func load() throws -> TriMouseConfig {
+        guard FileManager.default.fileExists(atPath: url.path) else { return TriMouseConfig() }
+        return try read(from: url)
+    }
+
+    public func read(from source: URL) throws -> TriMouseConfig {
+        try Self.decode(Data(contentsOf: source))
+    }
+
+    // 静态结构逐字段补齐。动态映射允许显式清空，不能把已删除的按键重新加回来。
+    public static func decode(_ data: Data) throws -> TriMouseConfig {
+        typealias Object = [String: Any]
+        func object<T: Encodable>(_ value: T) throws -> Object {
+            try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? Object ?? [:]
+        }
+        guard var input = try JSONSerialization.jsonObject(with: data) as? Object else { throw StoreError.invalid }
+        let defaults = try object(TriMouseConfig())
+        let blank = try object(ButtonRule())
+        let action = try object(BindingAction())
+        func fillButtons(_ value: Any?) throws -> Object {
+            guard var map = value as? Object else { throw StoreError.invalid }
+            for (key, item) in map {
+                guard var rule = item as? Object else { throw StoreError.invalid }
+                let base = (defaults["buttons"] as? Object)?[key] as? Object ?? blank
+                for field in ["click", "longPress"] {
+                    if let fields = rule[field] as? Object {
+                        rule[field] = action.merging(fields) { _, new in new }
+                    }
+                }
+                if let moves = rule["moves"] as? Object {
+                    rule["moves"] = try moves.mapValues { item -> Object in
+                        guard let fields = item as? Object else { throw StoreError.invalid }
+                        return action.merging(fields) { _, new in new }
+                    }
+                }
+                map[key] = base.merging(rule) { _, new in new }
+            }
+            return map
+        }
+        for key in ["scroll", "cursor"] {
+            if let fields = input[key] as? Object, let base = defaults[key] as? Object {
+                input[key] = base.merging(fields) { _, new in new }
+            }
+        }
+        if let buttons = input["buttons"] { input["buttons"] = try fillButtons(buttons) }
+        if let profiles = input["profiles"] as? Object {
+            input["profiles"] = try profiles.mapValues { item -> Object in
+                guard var profile = item as? Object else { throw StoreError.invalid }
+                if let buttons = profile["buttons"] { profile["buttons"] = try fillButtons(buttons) }
+                return profile
+            }
+        }
+        let merged = defaults.merging(input) { _, new in new }
+        let config = try JSONDecoder().decode(TriMouseConfig.self, from: JSONSerialization.data(withJSONObject: merged))
+        guard config.version == 1 else { throw StoreError.version }
+        return config
+    }
+
+    public func save(_ config: TriMouseConfig, to destination: URL? = nil) throws {
+        let file = destination ?? url
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(config)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: file, options: .atomic)
+    }
+
+    @discardableResult public func reset() throws -> TriMouseConfig {
+        let config = TriMouseConfig()
+        try save(config)
+        return config
+    }
+}
