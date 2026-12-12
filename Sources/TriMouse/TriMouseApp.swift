@@ -3,9 +3,16 @@ import AppKit
 import TriMouseCore
 
 @main
-struct TriMouseApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    var body: some Scene { Settings { EmptyView() } }
+enum TriMouseMain {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
+    }
 }
 
 @MainActor
@@ -28,7 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.model.refresh() }
         }
-        if !model.running { openSettings() }
+        if !model.running {
+            DispatchQueue.main.async { [weak self] in
+                self?.openSettings()
+            }
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -53,16 +64,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func openSettings() {
         if window == nil {
             model.tab = model.running ? 0 : 4
-            let view = Preferences(model: model)
-            let w = NSWindow(contentViewController: NSHostingController(rootView: view))
+            let rect = NSRect(x: 0, y: 0, width: 740, height: 650)
+            let w = NSWindow(
+                contentRect: rect,
+                styleMask: [.titled, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            let hosting = NSHostingView(rootView: Preferences(model: model))
+            hosting.frame = rect
+            hosting.autoresizingMask = [.width, .height]
+            w.contentView = hosting
+            w.setContentSize(rect.size)
             w.title = "TriMouse 设置"
-            w.styleMask = [.titled, .closable, .miniaturizable]
             w.isReleasedWhenClosed = false
             w.center()
             window = w
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+        window?.orderFrontRegardless()
     }
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
