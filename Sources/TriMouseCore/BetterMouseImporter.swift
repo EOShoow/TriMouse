@@ -128,6 +128,7 @@ private struct Parser {
         } else if global { notes.insert("全局 scl 缺失或格式异常。") }
 
         var rules = result.buttons
+        var disabledMoves = Set<Int>()
         if let buttons = item["btn"] as? [Any] {
             var parsed: [Int: ButtonRule] = [:]
             for (key, payload) in pairs(buttons) {
@@ -145,15 +146,19 @@ private struct Parser {
                         }
                         for (index, data) in pairs(entries) {
                             guard let info = data as? Dict else { notes.insert("跳过损坏的按键动作。"); continue }
-                            guard info.flag("enabled") != false else { continue }
+                            if info.flag("enabled") == false {
+                                if kind == "Move" { disabledMoves.insert(n) }
+                                continue
+                            }
                             let binding = action(info)
                             switch kind {
                             case "Click": rule.click = binding
                             case "LongPress": rule.longPress = binding
                             case "Move":
-                                let directions: [Int: Direction] = [0: .up, 1: .left, 3: .right, 4: .down]
-                                if let dir = directions[index as? Int ?? -1] { rule.moves[dir.rawValue] = binding }
-                                else { notes.insert("跳过未知手势方向。") }
+                                if let i = index as? Int, let dir = Direction.allCases.first(where: { $0.betterMouseIndex == i }) {
+                                    rule.moves[dir.rawValue] = binding
+                                    notes.insert("Move 方向按十字布局推断：0 ↑、1 ←、3 →、4 ↓，2 为中心。")
+                                } else { notes.insert("跳过未知手势方向。") }
                             default: notes.insert("跳过未知按键类型。")
                             }
                         }
@@ -164,8 +169,19 @@ private struct Parser {
             if !parsed.isEmpty || buttons.isEmpty { rules = parsed }
         } else if item["btn"] != nil || global { notes.insert("btn 缺失或格式异常，保留原有侧键。") }
         if let n = item["panBtn"] as? Int {
+            // Help pan：指定平移键会禁用该键的拖动手势。单凭整数无法确认键号。
+            let inherited = rules[n]?.pan == true
             for number in rules.keys { rules[number]?.pan = false }
-            if (2...31).contains(n) { rules[n, default: ButtonRule()].pan = true }
+            if (2...31).contains(n) {
+                if (item.number("panMod") ?? 0) != 0 {
+                    notes.insert("panBtn=\(n) 需要修饰键，未启用无修饰键平移。")
+                } else if rules[n]?.moves.isEmpty == true && (disabledMoves.contains(n) || inherited) {
+                    rules[n]?.pan = true
+                    notes.insert("panBtn=\(n) 与该键停用的 Move 一致，推断侧键 \(n) 开启平移。超过 \(Int(result.panDeadzone)) 点才平移，可在按键页关闭。")
+                } else {
+                    notes.insert("panBtn=\(n) 缺少同键 Move 停用证据或存在启用的手势，保留原绑定。需要平移可在按键页开启。")
+                }
+            }
         }
         for number in rules.keys where rules[number]?.pan == true {
             if let inertia = item.flag("panInertia") { rules[number]?.panInertia = inertia }
@@ -186,14 +202,14 @@ private struct Parser {
         var a = BindingAction()
         if info.flag("isHotkey") == true, let code = info["hotkeyKey"] as? Int,
            let key = CGKeyCode(exactly: code) {
-            let mask: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand, .maskShift]
             let flags = (info["hotkeyMod"] as? NSNumber)?.uint64Value ?? 0
-            a = BindingAction(.shortcut, keyCode: key, flags: flags & mask.rawValue)
+            let normalized = BindingAction.shortcutFlags(CGEventFlags(rawValue: flags), for: key)
+            a = BindingAction(.shortcut, keyCode: key, flags: normalized.rawValue)
         } else if id == 24, let name = info["appName"] as? String, !name.isEmpty {
             a = BindingAction(.launchApp, app: name)
         } else if id == 36 || id == 37 {
             a = BindingAction(id == 36 ? .volumeUp : .volumeDown, sourceID: id)
-            notes.insert("Move 方向暂按 0 上、1 左、3 右、4 下，36/37 暂按音量增/减。请在按键页核对。")
+            notes.insert("动作 36/37 暂按音量增加/降低，编号无明文对照。按键页可一键改为放大/缩小。")
         } else { notes.insert("未识别的动作已停用。") }
         a.clickThrough = info.flag("clickTh") == true && info.flag("clickThEn") != false
         a.multiShot = info.flag("multiShot") ?? false

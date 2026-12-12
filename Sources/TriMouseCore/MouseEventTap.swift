@@ -1,27 +1,43 @@
 import AppKit
 import CoreGraphics
 
-// 仅在主线程安装和移除。窗口列表短时复用，移动事件不查询窗口。
+// 滚轮事件短时复用窗口列表，侧键动作触发时单独查询。
 @MainActor
-private struct WindowLookup {
+struct WindowLookup {
     private var windows: [(CGRect, pid_t)] = []
     private var updated: TimeInterval = -.infinity
+
+    static func visibleWindows() -> [(CGRect, pid_t)] {
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        return (info as? [[String: Any]] ?? []).compactMap { w in
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? pid_t,
+                  let bounds = w[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds), !frame.isEmpty else { return nil }
+            return (frame, pid)
+        }
+    }
+
     mutating func owner(at point: CGPoint, time: TimeInterval) -> NSRunningApplication? {
         if time - updated > 0.15 {
             updated = time
-            let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            windows = (info as? [[String: Any]] ?? []).compactMap { w in
-                guard (w[kCGWindowLayer as String] as? Int) == 0,
-                      (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
-                      let pid = w[kCGWindowOwnerPID as String] as? pid_t,
-                      let bounds = w[kCGWindowBounds as String] as? NSDictionary,
-                      let frame = CGRect(dictionaryRepresentation: bounds) else { return nil }
-                return (frame, pid)
-            }
+            windows = Self.visibleWindows()
         }
         guard let (_, pid) = windows.first(where: { $0.0.contains(point) }) else { return nil }
         return NSRunningApplication(processIdentifier: pid)
     }
+}
+
+@MainActor
+struct ButtonOutput {
+    // 在动作触发位置重新查询，不复用按下时的窗口或滚轮缓存。
+    var ownerPID: @MainActor (CGPoint) -> pid_t? = { point in
+        WindowLookup.visibleWindows().first { $0.0.contains(point) }?.1
+    }
+    var frontPID: @MainActor () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var activate: @MainActor (pid_t) -> Bool = { NSRunningApplication(processIdentifier: $0)?.activate() ?? false }
+    var perform: @MainActor (BindingAction) -> Void = EventOutput.perform
 }
 
 @MainActor
@@ -39,8 +55,9 @@ public final class MouseEventTap {
     private let animator = SmoothScrollAnimator()
     private var cursor = CursorEngine()
     private var buttons = ButtonGestureEngine()
-    private var pending: [Int: CGEvent] = [:]
-    private var holds: [Int: DispatchWorkItem] = [:]
+    private var holds: [Int: DispatchSourceTimer] = [:]
+    private var generation = 0
+    var output = ButtonOutput()
     private let scroll = ScrollEngine()
     private var lastWheel: (time: TimeInterval, delta: CGPoint, pid: pid_t?)?
     public init() {}
@@ -75,7 +92,7 @@ public final class MouseEventTap {
         animator.cancel()
         for item in holds.values { item.cancel() }
         holds.removeAll()
-        pending.removeAll()
+        generation &+= 1
         lastWheel = nil
         buttons = ButtonGestureEngine()
         cursor = CursorEngine()
@@ -89,19 +106,20 @@ public final class MouseEventTap {
         resetInput()
     }
 
-    private func consume(_ type: CGEventType, _ event: CGEvent) -> Bool {
+    func consume(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             resetInput()
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             return false
         }
         guard event.getIntegerValueField(.eventSourceUserData) != EventOutput.marker else { return false }
-        let now = ProcessInfo.processInfo.systemUptime
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
         switch type {
         case .scrollWheel:
             return wheel(event, now)
         case .otherMouseDown, .otherMouseDragged, .otherMouseUp:
-            if side(type, event, now) { return true }
+            let time = event.timestamp == 0 ? now : min(now, Double(event.timestamp) / 1_000_000_000)
+            if side(type, event, time) { return true }
             if type == .otherMouseDragged { adjust(event) }
         case .leftMouseDown:
             cursor.leftDown(at: event.location)
@@ -168,47 +186,71 @@ public final class MouseEventTap {
     private func side(_ type: CGEventType, _ event: CGEvent, _ now: TimeInterval) -> Bool {
         let number = Int(event.getIntegerValueField(.mouseEventButtonNumber))
         if type == .otherMouseDown {
-            let owner = windows.owner(at: event.location, time: now)
-            let front = NSWorkspace.shared.frontmostApplication
-            let active = PerAppProfileResolver.resolve(config, underPointer: owner?.bundleIdentifier,
-                                                        frontmost: front?.bundleIdentifier)
+            var active = config
+            if config.profiles.values.contains(where: { $0.buttons != nil }) {
+                let owner = windows.owner(at: event.location, time: now)
+                active = PerAppProfileResolver.resolve(config, underPointer: owner?.bundleIdentifier,
+                                                        frontmost: NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+            }
             guard buttons.down(number, at: event.location, time: now, config: active) else { return false }
             animator.cancel()
-            pending[number] = event.copy()
-            holds[number]?.cancel()
-            if active.buttons[number]?.longPress.kind != ActionKind.none {
-                let item = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    let effects = self.buttons.tick(number, time: ProcessInfo.processInfo.systemUptime)
-                    for case .perform(let action) in effects { EventOutput.perform(action) }
-                }
-                holds[number] = item
-                DispatchQueue.main.asyncAfter(deadline: .now() + active.longPressPeriod.limited(0.05...3), execute: item)
-            }
+            holds.removeValue(forKey: number)?.cancel()
+            if let deadline = buttons.longPressDeadline(number) { scheduleHold(number, deadline: deadline) }
             return true
         }
         guard buttons.owns(number) else { return false }
-        let released = type == .otherMouseUp
-        let effects = released ? buttons.up(number, time: now) : buttons.drag(number, to: event.location, time: now)
-        let target = ScrollTarget(pid: nil, location: event.location, flags: [], owner: nil)
+        let effects = type == .otherMouseUp ? buttons.up(number, at: event.location, time: now)
+                                            : buttons.drag(number, to: event.location, time: now)
+        if buttons.longPressDeadline(number) == nil { holds.removeValue(forKey: number)?.cancel() }
+        apply(effects, at: event.location)
+        return true
+    }
+
+    private func scheduleHold(_ number: Int, deadline: TimeInterval) {
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        let fire = DispatchTime(uptimeNanoseconds: UInt64((deadline * 1_000_000_000).rounded(.up)))
+        timer.schedule(deadline: fire, leeway: .nanoseconds(0))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.buttons.longPressDeadline(number) == deadline,
+                  let point = self.buttons.location(number) else { return }
+            self.holds.removeValue(forKey: number)?.cancel()
+            let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+            // 即使系统提前唤醒，也不能丢失这次长按。
+            guard now >= deadline else { self.scheduleHold(number, deadline: deadline); return }
+            self.apply(self.buttons.tick(number, time: now), at: point)
+        }
+        holds[number] = timer
+        timer.resume()
+    }
+
+    private func apply(_ effects: [ButtonGestureEngine.Effect], at point: CGPoint) {
+        let target = ScrollTarget(pid: nil, location: point, flags: [], owner: nil)
         for effect in effects {
             switch effect {
             case .perform(let action):
-                DispatchQueue.main.async { EventOutput.perform(action) }
-            case .replayClick:
-                if let down = pending[number], let up = event.copy() {
-                    down.timestamp = up.timestamp
-                    EventOutput.post(down)
-                    EventOutput.post(up)
+                // 激活窗口和唤出应用可能较慢，先退出同步 event tap 回调。
+                DispatchQueue.main.async { [weak self, generation] in
+                    guard let self, self.generation == generation else { return }
+                    if action.clickThrough, let pid = self.output.ownerPID(point), pid != self.output.frontPID() {
+                        guard self.output.activate(pid) else { return }
+                        self.performWhenActive(action, pid: pid, generation: generation, retries: 20)
+                    } else {
+                        self.output.perform(action)
+                    }
                 }
             case .pan(let delta): EventOutput.pixel(delta, target: target)
             case .inertia(let delta): animator.feed(delta, target: target)
             }
         }
-        if released {
-            holds.removeValue(forKey: number)?.cancel()
-            pending[number] = nil
+    }
+
+    // activate() 只表示系统受理请求。等前台 PID 一致再发送，避免将快捷键发给原窗口。
+    private func performWhenActive(_ action: BindingAction, pid: pid_t, generation: Int, retries: Int) {
+        guard self.generation == generation else { return }
+        if output.frontPID() == pid { output.perform(action); return }
+        guard retries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [weak self] in
+            self?.performWhenActive(action, pid: pid, generation: generation, retries: retries - 1)
         }
-        return true
     }
 }

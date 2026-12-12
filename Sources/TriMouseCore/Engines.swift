@@ -84,15 +84,15 @@ public struct ButtonGestureEngine {
         case perform(BindingAction)
         case pan(CGPoint)
         case inertia(CGPoint)
-        case replayClick
     }
-    private enum Phase { case pending, long, gesture, pan }
+    private enum Phase { case pending, longPressFired, gestureActive, pan }
     private struct Press {
         let rule: ButtonRule
         let deadline: TimeInterval
         let threshold: Double
         let deadzone: Double
         var anchor: CGPoint
+        var location: CGPoint
         var lastTime: TimeInterval
         var phase: Phase = .pending
         var lastPan = CGPoint.zero
@@ -101,41 +101,53 @@ public struct ButtonGestureEngine {
     private var presses: [Int: Press] = [:]
     public init() {}
     public func owns(_ button: Int) -> Bool { presses[button] != nil }
+    func location(_ button: Int) -> CGPoint? { presses[button]?.location }
+    func longPressDeadline(_ button: Int) -> TimeInterval? {
+        guard let s = presses[button], s.phase == .pending, s.rule.longPress.kind != .none else { return nil }
+        return s.deadline
+    }
+
     @discardableResult
     public mutating func down(_ button: Int, at point: CGPoint, time: TimeInterval, config: TriMouseConfig) -> Bool {
         guard button >= 2, let rule = config.buttons[button], rule.active else { return false }
+        let threshold = config.gestureThreshold.limited(3...500)
+        let deadzone = rule.pan ? config.panDeadzone.limited(1...100)
+                                : config.gestureDeadzone.limited(1...(threshold - 1))
         presses[button] = Press(rule: rule,
             deadline: time + config.longPressPeriod.limited(0.05...3),
-            threshold: config.gestureThreshold.limited(3...500), deadzone: config.panDeadzone.limited(1...100),
-            anchor: point, lastTime: time)
+            threshold: threshold, deadzone: deadzone,
+            anchor: point, location: point, lastTime: time)
         return true
     }
 
     public mutating func tick(_ button: Int, time: TimeInterval) -> [Effect] {
-        guard let state = presses[button], state.phase == .pending,
-              state.rule.longPress.kind != .none, time >= state.deadline else { return [] }
-        presses[button]?.phase = .long
+        guard let deadline = longPressDeadline(button), time >= deadline, let state = presses[button] else { return [] }
+        presses[button]?.phase = .longPressFired
         return [.perform(state.rule.longPress)]
     }
 
     public mutating func drag(_ button: Int, to point: CGPoint, time: TimeInterval) -> [Effect] {
         let due = tick(button, time: time)
-        guard var s = presses[button], s.phase != .long else { return due }
+        guard var s = presses[button], s.phase != .longPressFired else { return due }
+        s.location = point
+        defer { presses[button] = s }
         let dx = point.x - s.anchor.x, dy = point.y - s.anchor.y
-        if s.rule.pan {
-            guard s.phase == .pan || hypot(dx, dy) > s.deadzone else { return [] }
+        if s.phase == .pending {
+            guard hypot(dx, dy) > s.deadzone,
+                  s.rule.pan || s.rule.longPress.kind != .none || s.rule.moves.values.contains(where: { $0.kind != .none })
+            else { return [] }
+            // 越过死区即放弃单击和长按，首次方向动作仍须达到触发距离。
+            s.phase = s.rule.pan ? .pan : .gestureActive
+        }
+        if s.phase == .pan {
             let sign = s.rule.panInvert ? -1.0 : 1.0
-            s.phase = .pan
             s.anchor = point
             s.lastPan = CGPoint(x: -dx * sign, y: dy * sign)
             s.lastTime = time
-            presses[button] = s
             return [.pan(s.lastPan)]
         }
-        guard max(abs(dx), abs(dy)) >= s.threshold,
-              s.rule.moves.values.contains(where: { $0.kind != .none }) else { return [] }
+        guard max(abs(dx), abs(dy)) >= s.threshold else { return [] }
         let direction: Direction = abs(dx) > abs(dy) ? (dx > 0 ? .right : .left) : (dy > 0 ? .down : .up)
-        s.phase = .gesture
         s.anchor = point
         var effects: [Effect] = []
         if let action = s.rule.moves[direction.rawValue], action.kind != .none,
@@ -143,26 +155,28 @@ public struct ButtonGestureEngine {
             effects.append(.perform(action))
             s.fired.insert(direction)
         }
-        presses[button] = s
         return effects
     }
 
-    public mutating func up(_ button: Int, time: TimeInterval) -> [Effect] {
-        let due = tick(button, time: time)
+    public mutating func up(_ button: Int, at point: CGPoint? = nil, time: TimeInterval) -> [Effect] {
+        // 快速拖动可能只收到抬起坐标，不能因此误判为单击。
+        var effects: [Effect] = []
+        if let point, let last = location(button), point != last {
+            effects = drag(button, to: point, time: time)
+        } else {
+            effects = tick(button, time: time)
+        }
         guard let s = presses.removeValue(forKey: button) else { return [] }
         switch s.phase {
         case .pending:
-            var result: [Effect] = []
-            if s.rule.click.kind == .none || s.rule.click.clickThrough { result.append(.replayClick) }
-            if s.rule.click.kind != .none { result.append(.perform(s.rule.click)) }
-            return result
+            if s.rule.click.kind != .none { effects.append(.perform(s.rule.click)) }
         case .pan:
             if s.rule.panInertia && time - s.lastTime < 0.08 {
-                return [.inertia(CGPoint(x: s.lastPan.x * 3, y: s.lastPan.y * 3))]
+                effects.append(.inertia(CGPoint(x: s.lastPan.x * 3, y: s.lastPan.y * 3)))
             }
-            return []
-        case .long, .gesture: return due
+        case .longPressFired, .gestureActive: break
         }
+        return effects
     }
 }
 

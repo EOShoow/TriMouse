@@ -15,7 +15,10 @@ struct ConfigTests {
         #expect(config.scroll.smooth)
         #expect(config.scroll.verticalReverse)
         #expect(config.cursor.gain == 1.4)
-        #expect(config.buttons[4]?.pan == true)
+        #expect(config.buttons[4]?.pan == false)
+        #expect(config.gestureDeadzone == 5)
+        let old = try ConfigStore.decode(Data(#"{"buttons":{"4":{"pan":true}}}"#.utf8))
+        #expect(old.buttons[4]?.pan == true)
     }
 
     @Test func explicitEmptyAndPartialActions() throws {
@@ -48,10 +51,11 @@ struct ConfigTests {
 
 struct ImportTests {
     typealias Map = [String: Any]
+    let arrowFlags: CGEventFlags = [.maskControl, .maskNumericPad, .maskSecondaryFn]
     func binary(_ data: Map) throws -> Data {
         try PropertyListSerialization.data(fromPropertyList: data, format: .binary, options: 0)
     }
-    func fixture() throws -> Data {
+    func fixture(panBtn: Int = 4, panMod: Int = 0, fourthMove: Bool? = false) throws -> Data {
         let cursor: Map = ["en": true, "res": [5.0, 12.0], "acc": [300, 58]]
         let base: Map = ["optCsr": cursor, "leftDragLimit": true, "leftDragLimitRange": 6, "longPressPeriod": 0.35]
         let click: Map = ["isHotkey": true, "hotkeyKey": 124, "hotkeyMod": 10748161, "clickTh": true, "clickThEn": true]
@@ -60,10 +64,17 @@ struct ImportTests {
             4, ["actionSel": 37, "multiShot": true] as Map, 1, ["enabled": false, "actionSel": 36] as Map]
         let group: [Any] = [["Click": Map()], [2, click] as [Any], ["LongPress": Map()],
                             [2, hold] as [Any], ["Move": Map()], move]
-        let buttons: [Any] = [3, [0, group] as [Any]]
+        var left = click
+        left["hotkeyKey"] = 123
+        var fourth: [Any] = [["Click": Map()], [2, left] as [Any]]
+        if let fourthMove {
+            fourth += [["Move": Map()], [0, ["enabled": fourthMove, "actionSel": 36] as Map] as [Any]]
+        }
+        let buttons: [Any] = [3, [0, group] as [Any], 4, [0, fourth] as [Any]]
         let scroll: Map = ["vertInvEn": false, "horiInvEn": true, "smoothEn": false, "speed": [4, 21],
                             "acc": [0.08, 0.2], "cmdSclGain": 3.162, "sclThrough": false]
-        let global: Map = ["scl": scroll, "sclEn": true, "btn": buttons, "panBtn": 4, "panInvert": true, "panInertia": false]
+        let global: Map = ["scl": scroll, "sclEn": true, "btn": buttons, "panBtn": panBtn,
+                           "panMod": panMod, "panInvert": true, "panInertia": false]
         let apps: Map = ["": global, "com.apple.ScreenContinuity": ["scl": ["smoothEn": true]],
                          "com.apple.Spotlight": ["sclEn": false], "ignored": ["enabled": false]]
         return try binary(["config": try binary(base), "appitems": try binary(["apps": apps])])
@@ -92,7 +103,7 @@ struct ImportTests {
         let report = BetterMouseImporter.parse(try fixture())
         let c = try #require(report.config)
         let rule = try #require(c.buttons[3])
-        #expect(rule.click.flags == CGEventFlags.maskControl.rawValue)
+        #expect(rule.click.flags == arrowFlags.rawValue)
         #expect(rule.click.keyCode == 124)
         #expect(rule.click.clickThrough)
         #expect(rule.longPress.app == "ChatGPT")
@@ -104,6 +115,38 @@ struct ImportTests {
         #expect(c.buttons[4]?.pan == true)
         #expect(c.buttons[4]?.panInvert == true)
         #expect(c.buttons[4]?.panInertia == false)
+        #expect(c.buttons[4]?.click.flags == arrowFlags.rawValue)
+        #expect(c.buttons[4]?.click.keyCode == 123)
+        #expect(report.diagnostics.contains { $0.contains("panBtn=4") && $0.contains("推断") })
+        #expect(report.diagnostics.contains { $0.contains("36/37") && $0.contains("音量") })
+        #expect(report.diagnostics.contains { $0.contains("0 ↑、1 ←、3 →、4 ↓") })
+    }
+
+    @Test func panNeedsCorroborationAndNeverOverridesMoves() throws {
+        for data in try [fixture(panBtn: 0), fixture(panBtn: 8), fixture(panMod: 1),
+                         fixture(fourthMove: nil), fixture(fourthMove: true)] {
+            let c = try #require(BetterMouseImporter.parse(data).config)
+            #expect(c.buttons[4]?.pan == false)
+            #expect(c.buttons[4]?.click.keyCode == 123)
+            #expect(c.buttons[8] == nil)
+        }
+        let active = BetterMouseImporter.parse(try fixture(fourthMove: true))
+        #expect(active.config?.buttons[4]?.moves["up"]?.kind == .volumeUp)
+        #expect(active.diagnostics.contains { $0.contains("panBtn=4") && $0.contains("保留原绑定") })
+    }
+
+    @Test func rebindOnlyImportedVolumePair() throws {
+        var rule = try #require(BetterMouseImporter.parse(try fixture()).config?.buttons[3])
+        rule.moves["left"] = BindingAction(.mute)
+        let original = rule
+        rule.rebindBetterMouseMoves(zoom: true)
+        #expect(rule.moves["up"]?.kind == .zoomIn)
+        #expect(rule.moves["down"]?.kind == .zoomOut)
+        #expect(rule.moves["up"]?.sourceID == 36)
+        #expect(rule.moves["down"]?.multiShot == true)
+        #expect(rule.moves["left"]?.kind == .mute)
+        rule.rebindBetterMouseMoves(zoom: false)
+        #expect(rule == original)
     }
 
     @Test func malformedMissingAndPartial() throws {
@@ -138,14 +181,33 @@ struct ImportTests {
         let c = try #require(report.config)
         #expect(c.profiles["com.apple.ScreenContinuity"]?.smooth == true)
         #expect(c.profiles["com.apple.Spotlight"]?.scrollEnabled == false)
-        #expect(c.buttons[3]?.click.flags == CGEventFlags.maskControl.rawValue)
+        #expect(c.longPressPeriod == 0.2)
+        for n in [3, 4] {
+            #expect(c.buttons[n]?.click.flags == arrowFlags.rawValue)
+            #expect(c.buttons[n]?.click.clickThrough == true)
+        }
         #expect(c.buttons[3]?.click.keyCode == 124)
         #expect(c.buttons[4]?.click.keyCode == 123)
         #expect(c.buttons[3]?.longPress.app == "ChatGPT")
         #expect(c.buttons[3]?.moves.count == 4)
+        for (dir, id) in [("up", 36), ("right", 36), ("left", 37), ("down", 37)] {
+            let action = try #require(c.buttons[3]?.moves[dir])
+            #expect(action.sourceID == id)
+            #expect(action.kind == (id == 36 ? .volumeUp : .volumeDown))
+            #expect(action.multiShot && !action.clickThrough)
+        }
         #expect(c.buttons[4]?.pan == true)
         #expect(c.buttons[4]?.moves.isEmpty == true)
         #expect(c.profiles.values.allSatisfy { $0.buttons == nil })
+        var engine = ButtonGestureEngine()
+        let left = try #require(c.buttons[4]?.click)
+        let first = engine.down(4, at: .zero, time: 0, config: c)
+        #expect(first)
+        #expect(engine.up(4, at: .init(x: 3, y: 4), time: 0.1) == [.perform(left)])
+        let second = engine.down(4, at: .zero, time: 1, config: c)
+        #expect(second)
+        #expect(engine.drag(4, to: CGPoint(x: 6, y: 0), time: 1.1) == [.pan(CGPoint(x: -6, y: 0))])
+        #expect(engine.up(4, time: 1.3).isEmpty)
         #expect(try ConfigStore.decode(JSONEncoder().encode(c)) == c)
         #expect(try Data(contentsOf: url) == before)
     }

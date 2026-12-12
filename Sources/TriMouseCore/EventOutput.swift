@@ -76,13 +76,34 @@ enum EventOutput {
         }
     }
 
-    private static func shortcut(_ key: CGKeyCode, _ flags: CGEventFlags) {
-        for down in [true, false] {
-            if let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down) {
-                event.flags = flags
-                post(event)
-            }
+    static func shortcut(_ key: CGKeyCode, _ flags: CGEventFlags,
+                         send: (CGEvent, CGEventTapLocation) -> Void = { $0.post(tap: $1) }) {
+        let mainFlags = BindingAction.shortcutFlags(flags, for: key)
+        let modifiers: [(CGKeyCode, CGEventFlags)] = [
+            (59, .maskControl), (58, .maskAlternate), (56, .maskShift), (55, .maskCommand)
+        ]
+        let required = modifiers.filter { mainFlags.contains($0.1) }
+        let source = CGEventSource(stateID: .privateState)
+        var events = [CGEvent]()
+        func append(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down) else { return false }
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: marker)
+            events.append(event)
+            return true
         }
+        // 先构造完整序列，防止中途创建失败留下按住的修饰键。
+        var held: CGEventFlags = []
+        for (code, flag) in required {
+            held.insert(flag)
+            guard append(code, down: true, flags: held) else { return }
+        }
+        guard append(key, down: true, flags: mainFlags), append(key, down: false, flags: mainFlags) else { return }
+        for (code, flag) in required.reversed() {
+            held.remove(flag)
+            guard append(code, down: false, flags: held) else { return }
+        }
+        for event in events { send(event, .cghidEventTap) }
     }
 
     private static func media(_ key: Int) {
@@ -95,13 +116,29 @@ enum EventOutput {
         }
     }
 
+    enum AppToggle { case hide, activate, reopen }
+
+    static func appToggle(active: Bool, hidden: Bool, visibleWindow: Bool) -> AppToggle {
+        if hidden || !visibleWindow { return .reopen }
+        return active ? .hide : .activate
+    }
+
     private static func toggleApp(_ name: String) {
         let workspace = NSWorkspace.shared
         guard !name.isEmpty else { return }
         if let app = workspace.runningApplications.first(where: {
             $0.bundleIdentifier == name || $0.localizedName == name || $0.bundleURL?.path == name
+                || $0.bundleURL?.lastPathComponent == name || $0.bundleURL?.deletingPathExtension().lastPathComponent == name
         }) {
-            if app.isActive { app.hide() } else { app.activate() }
+            let visible = WindowLookup.visibleWindows().contains { $0.1 == app.processIdentifier }
+            let intent = appToggle(active: app.isActive, hidden: app.isHidden, visibleWindow: visible)
+            if intent == .hide { app.hide(); return }
+            if app.isHidden { app.unhide() }
+            let activated = app.activate()
+            if intent == .reopen || !activated {
+                if !visible { restoreMinimizedWindow(of: app.processIdentifier) }
+                if let url = app.bundleURL { open(url) }
+            }
             return
         }
         let url: URL?
@@ -115,6 +152,31 @@ enum EventOutput {
                     .first { FileManager.default.fileExists(atPath: $0.path) }
         }
         guard let url, url.pathExtension == "app" else { NSSound.beep(); return }
-        workspace.openApplication(at: url, configuration: .init())
+        open(url)
+    }
+
+    private static func open(_ url: URL) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.createsNewApplicationInstance = false
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration)
+    }
+
+    private static func restoreMinimizedWindow(of pid: pid_t) {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+              let windows = value as? [AXUIElement] else { return }
+        for window in windows {
+            var minimized: CFTypeRef?
+            let key = kAXMinimizedAttribute as CFString
+            guard AXUIElementCopyAttributeValue(window, key, &minimized) == .success,
+                  minimized as? Bool == true else { continue }
+            if AXUIElementSetAttributeValue(window, key, kCFBooleanFalse) == .success {
+                AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+                return
+            }
+        }
     }
 }

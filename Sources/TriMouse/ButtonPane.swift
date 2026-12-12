@@ -16,15 +16,14 @@ struct ButtonPane: View {
             Form {
                 Section("单击") {
                     ActionEditor(action: rule.click, label: "松开时")
-                    if rule.click.wrappedValue.kind != .none {
-                        Toggle("同时传递原始点击", isOn: rule.click.clickThrough)
-                    } else {
-                        Text("未绑定单击操作时保留原始点击。").foregroundStyle(.secondary)
+                    if rule.click.wrappedValue.kind == .none {
+                        Text(rule.wrappedValue.active ? "此键已接管，单击不执行操作。" : "此键未绑定，保留原始点击。")
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Section("长按") {
                     ActionEditor(action: rule.longPress, label: "按住时")
-                    ScaleRow("长按阈值（共用）", $config.longPressPeriod, 0.05...2, 0.05, " 秒")
+                    ScaleRow("长按阈值（共用）", $config.longPressPeriod, 0.05...3, 0.05, " 秒")
                 }
                 Section {
                     Toggle("按住拖动时平移画布", isOn: rule.pan)
@@ -33,16 +32,32 @@ struct ButtonPane: View {
                         Toggle("松开后惯性滑动", isOn: rule.panInertia)
                         Toggle("反向平移", isOn: rule.panInvert)
                     } else {
-                        ScaleRow("触发距离（共用）", $config.gestureThreshold, 5...120, 1, " 点")
+                        ScaleRow("手势死区（共用）", $config.gestureDeadzone, 1...40, 1, " 点")
+                            .onChange(of: config.gestureDeadzone) { _, value in
+                                if config.gestureThreshold <= value { config.gestureThreshold = value + 1 }
+                            }
+                        ScaleRow("方向触发距离（共用）", $config.gestureThreshold, 5...120, 1, " 点")
+                            .onChange(of: config.gestureThreshold) { _, value in
+                                if config.gestureDeadzone >= value { config.gestureDeadzone = value - 1 }
+                            }
+                        if rule.wrappedValue.moves.values.contains(where: { $0.sourceID == 36 || $0.sourceID == 37 }) {
+                            HStack {
+                                Text("BetterMouse 方向与动作含义为推断").foregroundStyle(.secondary)
+                                Spacer()
+                                Button("36/37 改为音量 +/−") { rule.wrappedValue.rebindBetterMouseMoves(zoom: false) }
+                                Button("36/37 改为放大/缩小") { rule.wrappedValue.rebindBetterMouseMoves(zoom: true) }
+                            }
+                        }
                         ForEach(Direction.allCases, id: \.self) { direction in
                             ActionEditor(action: Binding(
                                 get: { rule.wrappedValue.moves[direction.rawValue] ?? BindingAction() },
                                 set: { rule.wrappedValue.moves[direction.rawValue] = $0 }),
-                                         label: direction.title, gesture: true)
+                                         label: direction.title, direction: direction)
                         }
                     }
                 } header: { Text("移动手势") } footer: {
-                    Text(rule.pan.wrappedValue ? "平移优先于方向手势，死区内松开仍触发单击。" : "连续触发会在每次移过指定距离时执行。")
+                    Text(rule.pan.wrappedValue ? "平移时停用方向手势。死区内松开可单击，超过死区只平移。"
+                         : "绑定长按或手势后，越过死区会取消单击与长按。达到触发距离才执行方向动作，勾选连续可重复触发。")
                 }
             }.id(number)
         }
@@ -52,14 +67,22 @@ struct ButtonPane: View {
 private struct ActionEditor: View {
     @Binding var action: BindingAction
     let label: String
-    var gesture = false
+    var direction: Direction?
+    private let throughTitle = "点击穿透（先激活指针下窗口）"
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(label)
-                if let id = action.sourceID { Text("原编号 \(id)").font(.caption).foregroundStyle(.secondary) }
+                if let direction, let id = action.sourceID {
+                    Text("Move \(direction.betterMouseIndex) · 原动作 \(id)").font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
-                if gesture { Toggle("连续", isOn: $action.multiShot).toggleStyle(.checkbox) }
+                if direction != nil {
+                    if action.kind != .none {
+                        Toggle("点击穿透", isOn: $action.clickThrough).toggleStyle(.checkbox).help(throughTitle)
+                    }
+                    Toggle("连续", isOn: $action.multiShot).toggleStyle(.checkbox)
+                }
                 Picker("操作", selection: $action.kind) {
                     ForEach(ActionKind.allCases, id: \.self) { kind in Text(kind.title).tag(kind) }
                 }.labelsHidden().frame(width: 170)
@@ -68,6 +91,9 @@ private struct ActionEditor: View {
                 HStack {
                     Text("虚拟键码")
                     TextField("键码", value: $action.keyCode, format: .number.grouping(.never)).labelsHidden().textFieldStyle(.roundedBorder).frame(width: 70)
+                    if (123...126).contains(action.keyCode) {
+                        Text(["←", "→", "↓", "↑"][Int(action.keyCode) - 123]).foregroundStyle(.secondary)
+                    }
                     Spacer()
                     modifier("⌃ Control", .maskControl)
                     modifier("⌥ Option", .maskAlternate)
@@ -85,6 +111,9 @@ private struct ActionEditor: View {
                         if panel.runModal() == .OK, let url = panel.url { action.app = url.path }
                     }
                 }
+            }
+            if direction == nil && action.kind != .none {
+                Toggle(throughTitle, isOn: $action.clickThrough).toggleStyle(.checkbox)
             }
         }
     }

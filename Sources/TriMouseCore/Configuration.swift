@@ -33,6 +33,16 @@ public struct CursorSettings: Codable, Equatable, Sendable {
 
 public enum Direction: String, Codable, CaseIterable, Sendable {
     case up, down, left, right
+
+    // BetterMouse 的 Click / LongPress 都在中心 2。按十字布局推断其余位置。
+    public var betterMouseIndex: Int {
+        switch self {
+        case .up: 0
+        case .left: 1
+        case .right: 3
+        case .down: 4
+        }
+    }
 }
 
 public enum ActionKind: String, Codable, CaseIterable, Sendable {
@@ -59,6 +69,13 @@ public struct BindingAction: Codable, Equatable, Sendable {
         self.multiShot = multiShot
         self.sourceID = sourceID
     }
+
+    // 导入、手动修改键码和旧 JSON 都走同一条规则。方向键附加位只属于主键。
+    static func shortcutFlags(_ flags: CGEventFlags, for key: CGKeyCode) -> CGEventFlags {
+        var result = flags.intersection([.maskControl, .maskAlternate, .maskCommand, .maskShift])
+        if (123...126).contains(key) { result.formUnion([.maskNumericPad, .maskSecondaryFn]) }
+        return result
+    }
 }
 
 public struct ButtonRule: Codable, Equatable, Sendable {
@@ -71,6 +88,16 @@ public struct ButtonRule: Codable, Equatable, Sendable {
     public init() {}
     public var active: Bool {
         pan || click.kind != .none || longPress.kind != .none || moves.values.contains { $0.kind != .none }
+    }
+
+    public mutating func rebindBetterMouseMoves(zoom: Bool) {
+        for direction in moves.keys {
+            switch moves[direction]?.sourceID {
+            case 36: moves[direction]?.kind = zoom ? .zoomIn : .volumeUp
+            case 37: moves[direction]?.kind = zoom ? .zoomOut : .volumeDown
+            default: continue
+            }
+        }
     }
 }
 
@@ -99,6 +126,7 @@ public struct TriMouseConfig: Codable, Equatable, Sendable {
     public var scroll = ScrollSettings()
     public var cursor = CursorSettings()
     public var longPressPeriod = 0.2
+    public var gestureDeadzone = 5.0
     public var gestureThreshold = 32.0
     public var panDeadzone = 5.0
     public var buttons: [Int: ButtonRule] = [:]
@@ -109,7 +137,6 @@ public struct TriMouseConfig: Codable, Equatable, Sendable {
         third.click = BindingAction(.shortcut, keyCode: 124, flags: CGEventFlags.maskControl.rawValue)
         third.longPress = BindingAction(.launchApp, app: "ChatGPT")
         fourth.click = BindingAction(.shortcut, keyCode: 123, flags: CGEventFlags.maskControl.rawValue)
-        fourth.pan = true
         buttons = [3: third, 4: fourth]
     }
 }

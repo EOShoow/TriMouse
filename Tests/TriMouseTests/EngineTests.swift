@@ -118,14 +118,35 @@ final class GestureTests {
         let action = BindingAction(.mute, clickThrough: true)
         config.buttons[6, default: ButtonRule()].click = action
         press(6)
-        #expect(engine.up(6, time: 0.1) == [.replayClick, .perform(action)])
+        #expect(engine.up(6, time: 0.1) == [.perform(action)])
+    }
+    @Test func testNoClickOnHoldOnlyBinding() {
+        config.buttons[3]?.click = .init()
+        press(3)
+        #expect(engine.up(3, time: 0.1).isEmpty)
     }
     @Test func testLongPressOnlyOnce() {
+        config.buttons[3]?.moves["right"] = .init(.zoomIn, multiShot: true)
         press(3)
+        #expect(engine.drag(3, to: CGPoint(x: 3, y: 4), time: 0.15).isEmpty)
         #expect(engine.tick(3, time: 0.19).isEmpty)
         #expect(engine.tick(3, time: 0.2) == [.perform(.init(.launchApp, app: "ChatGPT"))])
         #expect(engine.tick(3, time: 0.21).isEmpty)
+        #expect(engine.drag(3, to: CGPoint(x: 90, y: 0), time: 0.22).isEmpty)
         #expect(engine.up(3, time: 1).isEmpty)
+    }
+    @Test func testGestureClaimsPressBeforeFirstAction() {
+        config.buttons[3]?.moves["right"] = .init(.volumeUp, multiShot: true)
+        press(3)
+        #expect(engine.longPressDeadline(3) == 0.2)
+        #expect(engine.drag(3, to: .init(x: 6, y: 0), time: 0.199).isEmpty)
+        #expect(engine.longPressDeadline(3) == nil)
+        #expect(engine.tick(3, time: 0.2).isEmpty)
+        #expect(engine.drag(3, to: .init(x: 32, y: 0), time: 0.3) == [.perform(config.buttons[3]!.moves["right"]!)])
+        #expect(engine.up(3, time: 0.4).isEmpty)
+        press(3)
+        #expect(engine.drag(3, to: .init(x: -6, y: 0), time: 0.05).isEmpty)
+        #expect(engine.up(3, at: .zero, time: 0.1).isEmpty)
     }
     @Test func testLongPressOnReleaseWhenTimerDelayed() {
         press(3)
@@ -153,21 +174,36 @@ final class GestureTests {
         #expect(engine.up(3, time: 1.1).isEmpty)
     }
     @Test func testButtonFourWithinDeadzoneClicks() {
+        config.buttons[4]?.pan = true
         press(4)
         #expect(engine.drag(4, to: CGPoint(x: 3, y: 4), time: 0.1).isEmpty)
         #expect(engine.up(4, time: 0.4) == [.perform(.init(.shortcut, keyCode: 123, flags: CGEventFlags.maskControl.rawValue))])
     }
     @Test func testPanSuppressesClickAndProducesMomentum() {
+        config.buttons[4]?.pan = true
         press(4)
         #expect(engine.drag(4, to: .init(x: 9, y: 2), time: 0.1) == [.pan(.init(x: -9, y: 2))])
         #expect(engine.up(4, time: 0.12) == [.inertia(.init(x: -27, y: 6))])
     }
     @Test func testInvertedPanWithoutMomentum() {
+        config.buttons[4]?.pan = true
         config.buttons[4]?.panInvert = true
         config.buttons[4]?.panInertia = false
         press(4)
         #expect(engine.drag(4, to: .init(x: 10, y: 6), time: 0.1) == [.pan(.init(x: 10, y: -6))])
         #expect(engine.up(4, time: 0.11).isEmpty)
+    }
+    @Test func testPanDeadzoneAndCoalescedRelease() {
+        config.buttons[4]?.pan = true
+        config.buttons[4]?.panInertia = false
+        press(4)
+        #expect(engine.up(4, at: .init(x: 3, y: 4), time: 0.1) == [.perform(config.buttons[4]!.click)])
+        press(4)
+        #expect(engine.up(4, at: .init(x: 6, y: 0), time: 0.1) == [.pan(.init(x: -6, y: 0))])
+        press(4)
+        #expect(engine.drag(4, to: .init(x: 6, y: 0), time: 0.1) == [.pan(.init(x: -6, y: 0))])
+        #expect(engine.drag(4, to: .zero, time: 0.15) == [.pan(.init(x: 6, y: 0))])
+        #expect(engine.up(4, time: 0.2).isEmpty)
     }
 }
 
