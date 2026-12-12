@@ -5,8 +5,12 @@ source scripts/local-env.sh
 swift build -c release --product TriMouse
 bin="$(swift build -c release --show-bin-path)/TriMouse"
 app="$PWD/build/TriMouse.app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$bin" "$app/Contents/MacOS/TriMouse"
+if [ ! -f "$PWD/Resources/AppIcon.icns" ]; then
+  swift "$PWD/scripts/generate-icon.swift" "$PWD/Resources/AppIcon"
+fi
+install -m 644 "$PWD/Resources/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -14,6 +18,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>app.trimouse.TriMouse</string>
 <key>CFBundleName</key><string>TriMouse</string>
 <key>CFBundleExecutable</key><string>TriMouse</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
 <key>CFBundleVersion</key><string>1</string>
