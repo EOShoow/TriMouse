@@ -10,6 +10,7 @@ final class AppModel: ObservableObject {
         didSet {
             guard initialized else { return }
             tap.config = config
+            trackpadRunning = tap.trackpadRunning
             if oldValue.keyboard != config.keyboard { syncKeyboard() }
             if oldValue.cursor != config.cursor { syncPointer() }
             do {
@@ -25,6 +26,7 @@ final class AppModel: ObservableObject {
     @Published var accessibility = false
     @Published var monitoring = false
     @Published var running = false
+    @Published private(set) var trackpadRunning = false
     @Published var parallelApps: [String] = []
     @Published var login = false
     @Published var loginApproval = false
@@ -62,21 +64,43 @@ final class AppModel: ObservableObject {
         refresh()
     }
 
+    var middleStatus: String {
+        if !config.middleClick.enabled { return "已关闭" }
+        if !running { return status }
+        if parallelApps.contains("MiddleClick") { return "MiddleClick 运行中，已自动暂停此项" }
+        return trackpadRunning ? "内置触控板已接入" : "未能连接内置触控板"
+    }
+
+    var cornerStatus: String {
+        if !config.chromeCorner.enabled { return "已关闭" }
+        if !running { return status }
+        return parallelApps.contains("Hammerspoon") ? "Hammerspoon 运行中，已自动暂停此项" : "已启用 · 仅 Chrome 前台"
+    }
+
     func refresh() {
         accessibility = AXIsProcessTrusted()
         monitoring = CGPreflightListenEventAccess()
         if paused || !accessibility || !initialized { tap.stop() }
-        else if !tap.running { _ = tap.start() }
+        let ids = Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+            .compactMap { $0.bundleIdentifier?.lowercased() })
+        let apps = ["BetterMouse", "MiddleClick", "Hammerspoon"].filter { name in
+            ids.contains { $0.hasSuffix("." + name.lowercased()) }
+        }
+        if parallelApps != apps { parallelApps = apps }
+        tap.setCompanions(middleClick: apps.contains("MiddleClick"), hammerspoon: apps.contains("Hammerspoon"))
+        if initialized && !paused && accessibility && !tap.running { _ = tap.start() }
+        trackpadRunning = tap.trackpadRunning
         running = tap.running
         syncKeyboard()
         syncPointer()
         let state = SMAppService.mainApp.status
         loginApproval = state == .requiresApproval
         login = state == .enabled || loginApproval
-        let apps = NSWorkspace.shared.runningApplications
-        parallelApps = ["BetterMouse", "MiddleClick", "Hammerspoon"].filter { name in
-            apps.contains { $0.localizedName == name || $0.bundleIdentifier?.lowercased().hasSuffix("." + name.lowercased()) == true }
-        }
+    }
+
+    func wake() {
+        tap.stop()
+        refresh()
     }
 
     func togglePause() {
@@ -144,7 +168,7 @@ final class AppModel: ObservableObject {
     func importBetterMouse() {
         let report = BetterMouseImporter.read()
         let details = report.diagnostics.joined(separator: "\n")
-        guard let imported = report.config else {
+        guard var imported = report.config else {
             let alert = NSAlert()
             alert.messageText = "未导入 BetterMouse 配置"
             alert.informativeText = details
@@ -154,6 +178,8 @@ final class AppModel: ObservableObject {
         }
         if confirm("导入 BetterMouse 配置？",
             "将替换 TriMouse 的全局设置、键盘改键和 \(imported.profiles.count) 条应用规则。BetterMouse 文件保持原样。\n\n" + details, "导入") {
+            imported.middleClick = config.middleClick
+            imported.chromeCorner = config.chromeCorner
             replace(imported)
         }
     }

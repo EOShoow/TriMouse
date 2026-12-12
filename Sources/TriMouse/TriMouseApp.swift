@@ -30,6 +30,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         status.menu = menu
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            workspace.addObserver(self, selector: #selector(companionChanged), name: name, object: nil)
+        }
+        workspace.addObserver(self, selector: #selector(woke), name: NSWorkspace.didWakeNotification, object: nil)
         model.start()
         menuNeedsUpdate(menu)
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
@@ -42,6 +47,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func companionChanged(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              let id = app.bundleIdentifier?.lowercased(),
+              [".middleclick", ".hammerspoon", ".bettermouse"].contains(where: { id.hasSuffix($0) }) else { return }
+        model.refresh()
+    }
+    @objc private func woke(_ notification: Notification) { model.wake() }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         model.refresh()
         menu.removeAllItems()
@@ -51,6 +64,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(row)
         }
         entry("TriMouse · " + model.status, nil)
+        if model.config.middleClick.enabled { entry("触控板中键 · " + model.middleStatus, nil) }
+        if model.config.chromeCorner.enabled { entry("Chrome 热角 · " + model.cornerStatus, nil) }
         if !model.keyboardError.isEmpty { entry("键盘改键异常 · " + model.keyboardError, nil) }
         if !model.pointerError.isEmpty { entry("鼠标校准异常 · " + model.pointerError, nil) }
         entry(model.paused ? "恢复接管" : "暂停接管", #selector(pause))

@@ -12,7 +12,7 @@ struct Preferences: View {
                 Image(systemName: symbol).font(.system(size: 19, weight: .medium)).frame(height: 22)
                 Text(label).font(.callout)
             }
-            .frame(width: 108, height: 54)
+            .frame(width: 104, height: 54)
             .foregroundStyle(selected ? Color.accentColor : Color.primary)
             .background(selected ? Color.accentColor.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(Rectangle())
@@ -28,6 +28,7 @@ struct Preferences: View {
                 tab(5, "键盘", "keyboard")
                 tab(3, "分应用", "square.grid.2x2")
                 tab(4, "设置与权限", "gearshape")
+                tab(6, "触控与热角", "hand.draw")
             }
             Group {
                 switch model.tab {
@@ -36,6 +37,7 @@ struct Preferences: View {
                 case 2: ButtonPane(config: $model.config, number: $model.number)
                 case 5: KeyboardPane(settings: $model.config.keyboard, running: model.running, error: model.keyboardError)
                 case 3: ProfilesPane(config: $model.config, selection: $model.selectedProfile)
+                case 6: TouchAndCornerPane(model: model)
                 default: SystemPane(model: model)
                 }
             }
@@ -155,6 +157,81 @@ private struct CursorPane: View {
     }
 }
 
+private struct TouchAndCornerPane: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: $model.config.middleClick.enabled) {
+                    HStack {
+                        Text("内置触控板中键")
+                        Text(model.middleStatus).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                HStack {
+                    Text("触发手指数")
+                    Picker("触发手指数", selection: $model.config.middleClick.fingers) {
+                        Text("三指").tag(3)
+                        Text("四指").tag(4)
+                        Text("五指").tag(5)
+                    }.labelsHidden().pickerStyle(.segmented).frame(width: 200)
+                    Spacer()
+                    Toggle("轻点也触发中键", isOn: $model.config.middleClick.tapToClick).toggleStyle(.checkbox)
+                }.disabled(!model.config.middleClick.enabled)
+                MiddleClickExclusions(bundles: $model.config.middleClick.ignoredAppBundles)
+            }
+            Section {
+                Toggle(isOn: $model.config.chromeCorner.enabled) {
+                    HStack {
+                        Text("屏幕右上角")
+                        Text(model.cornerStatus).font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+                Group {
+                    ScaleRow("触发区域边长", $model.config.chromeCorner.size, 2...16, 1, " 点")
+                    ScaleRow("退出区域边长", $model.config.chromeCorner.exitSize, 16...64, 1, " 点")
+                    ScaleRow("停留时间", $model.config.chromeCorner.dwell, 0.1...1, 0.1, " 秒")
+                    ScaleRow("冷却时间", $model.config.chromeCorner.cooldown, 0.1...2, 0.1, " 秒")
+                }.disabled(!model.config.chromeCorner.enabled)
+            } footer: {
+                Text("Chrome 前台时发送 ⌘⇧O。指针离开退出区域并经过冷却时间后，才能再次触发。")
+            }
+        }
+    }
+}
+
+private struct MiddleClickExclusions: View {
+    @Binding var bundles: [String]
+
+    var body: some View {
+        HStack {
+            Text("中键排除应用")
+            Spacer()
+            Menu("添加运行中的应用") {
+                ForEach(NSWorkspace.shared.runningApplications.filter {
+                    $0.activationPolicy == .regular && $0.bundleIdentifier != nil
+                }.sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }, id: \.processIdentifier) { app in
+                    if let id = app.bundleIdentifier {
+                        Button(app.localizedName ?? id) {
+                            if !bundles.contains(id) { bundles.append(id) }
+                        }.disabled(bundles.contains(id))
+                    }
+                }
+            }.fixedSize()
+        }
+        ForEach(bundles, id: \.self) { id in
+            HStack {
+                let name = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?.deletingPathExtension().lastPathComponent
+                Text(name ?? id).lineLimit(1).help(id)
+                Spacer()
+                Button("移除") { bundles.removeAll { $0 == id } }
+                    .accessibilityLabel("移除 \(name ?? id) 的排除规则")
+            }
+        }
+    }
+}
+
 private struct SystemPane: View {
     @ObservedObject var model: AppModel
     var body: some View {
@@ -167,11 +244,17 @@ private struct SystemPane: View {
                     Button("在系统设置中允许登录项") { SMAppService.openSystemSettingsLoginItems() }
                 }
             }
-            Section("并行运行") {
-                if model.parallelApps.isEmpty { Text("未检测到 BetterMouse、MiddleClick 或 Hammerspoon。") }
-                else {
-                    Text(model.parallelApps.joined(separator: "、") + " 正在运行。相同的按键或滚轮规则可能会叠加。")
+            Section {
+                LabeledContent("触控板中键", value: model.middleStatus)
+                LabeledContent("Chrome 右上角", value: model.cornerStatus)
+                if model.parallelApps.contains("BetterMouse") {
+                    Label("BetterMouse 正在运行，相同的按键或滚轮规则可能会叠加。", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
                 }
+            } header: {
+                Text("并行运行")
+            } footer: {
+                Text("检测到 MiddleClick 时自动暂停触控板中键，检测到 Hammerspoon 时自动暂停 Chrome 热角，避免重复触发。")
             }
             Section("配置") {
                 HStack {

@@ -49,6 +49,11 @@ public final class MouseEventTap {
         didSet {
             animator.cancel()
             lastWheel = nil
+            if oldValue.chromeCorner != config.chromeCorner { hotCorner.reset() }
+            if oldValue.middleClick != config.middleClick {
+                middle.reset()
+                syncTrackpad()
+            }
             if oldValue.cursor != config.cursor { cursor = CursorEngine() }
             if running && oldValue.keyboard.shortcuts.isEmpty != config.keyboard.shortcuts.isEmpty {
                 stop()
@@ -56,6 +61,44 @@ public final class MouseEventTap {
             }
         }
     }
+    private let trackpad = TrackpadSource()
+    let middle = MiddleClick()
+    var hotCorner = ChromeHotCorner()
+    private var externalMiddle = false
+    private var externalCorner = false
+    public var trackpadRunning: Bool { trackpad.running }
+    public var cornerEnabled: Bool { config.chromeCorner.enabled && !externalCorner }
+
+    public func setCompanions(middleClick: Bool, hammerspoon: Bool) {
+        if externalCorner != hammerspoon {
+            externalCorner = hammerspoon
+            hotCorner.reset()
+        }
+        if externalMiddle != middleClick {
+            externalMiddle = middleClick
+            middle.reset()
+        }
+        syncTrackpad()
+    }
+
+    private func syncTrackpad() {
+        guard config.middleClick.enabled, !externalMiddle, running else {
+            trackpad.stop()
+            middle.reset()
+            return
+        }
+        guard !trackpad.running else { return }
+        middle.reset()
+        trackpad.start { [weak self] frame in
+            guard let self else { return }
+            if ProcessInfo.processInfo.systemUptime - frame.time > 0.15 {
+                self.middle.reset()
+                return
+            }
+            self.middle.frame(frame, settings: self.config.middleClick)
+        }
+    }
+
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var windows = WindowLookup()
@@ -88,7 +131,7 @@ public final class MouseEventTap {
         if running { return true }
         stop()
         var types: [CGEventType] = [.scrollWheel, .mouseMoved, .leftMouseDown, .leftMouseDragged,
-            .leftMouseUp, .rightMouseDragged, .otherMouseDown, .otherMouseDragged, .otherMouseUp]
+            .leftMouseUp, .rightMouseDown, .rightMouseUp, .rightMouseDragged, .otherMouseDown, .otherMouseDragged, .otherMouseUp]
         if !config.keyboard.shortcuts.isEmpty { types += [.keyDown, .keyUp] }
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let callback: CGEventTapCallBack = { _, type, event, context in
@@ -107,10 +150,13 @@ public final class MouseEventTap {
         self.source = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        syncTrackpad()
         return running
     }
 
     private func resetInput() {
+        hotCorner.reset()
+        middle.reset(release: true)
         animator.cancel()
         EventOutput.stop()
         for item in holds.values { item.cancel() }
@@ -126,6 +172,7 @@ public final class MouseEventTap {
     }
 
     public func stop() {
+        trackpad.stop()
         if let port { CGEvent.tapEnable(tap: port, enable: false); CFMachPortInvalidate(port) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         source = nil
@@ -141,6 +188,7 @@ public final class MouseEventTap {
         }
         guard event.getIntegerValueField(.eventSourceUserData) != EventOutput.marker else { return false }
         let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        if middle.remap(type, event, now: now, settings: config.middleClick) { return false }
         switch type {
         case .keyDown, .keyUp:
             return keyBindings.consume(type, event, settings: config.keyboard) { [output] action in
@@ -182,6 +230,14 @@ public final class MouseEventTap {
             adjust(event)
         case .mouseMoved, .rightMouseDragged:
             adjust(event)
+            if type == .mouseMoved, cornerEnabled {
+                hotCorner.move(to: event.location, settings: config.chromeCorner) { [weak self] pid in
+                    guard let self, self.cornerEnabled, self.output.frontPID() == pid else { return }
+                    let action = BindingAction(.shortcut, keyCode: 31,
+                        flags: CGEventFlags([.maskCommand, .maskShift]).rawValue)
+                    self.output.perform(action, ShortcutTarget(targetPID: pid, frontPID: self.output.frontPID))
+                }
+            }
         default: break
         }
         return false

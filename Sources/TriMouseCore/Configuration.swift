@@ -201,6 +201,8 @@ public struct TriMouseConfig: Codable, Equatable, Sendable {
     public var scroll = ScrollSettings()
     public var cursor = CursorSettings()
     public var keyboard = KeyboardSettings()
+    public var middleClick = MiddleClickSettings()
+    public var chromeCorner = ChromeCornerSettings()
     public var longPressPeriod = 0.2
     public var gestureDeadzone = 5.0
     public var gestureThreshold = 32.0
@@ -307,7 +309,7 @@ public struct ConfigStore {
             }
             return map
         }
-        for key in ["scroll", "cursor", "keyboard"] {
+        for key in ["scroll", "cursor", "keyboard", "middleClick", "chromeCorner"] {
             if let fields = input[key] as? Object, let base = defaults[key] as? Object {
                 input[key] = base.merging(fields) { _, new in new }
             }
@@ -323,6 +325,10 @@ public struct ConfigStore {
         let merged = defaults.merging(input) { _, new in new }
         let config = try JSONDecoder().decode(TriMouseConfig.self, from: JSONSerialization.data(withJSONObject: merged))
         guard config.version == 1 else { throw StoreError.version }
+        let corner = config.chromeCorner
+        guard (3...5).contains(config.middleClick.fingers), (2...16).contains(corner.size),
+              (16...64).contains(corner.exitSize), (0.1...1).contains(corner.dwell),
+              (0.1...2).contains(corner.cooldown) else { throw StoreError.invalid }
         let ids = config.keyboard.mappings.map(\.id)
         guard Set(ids).count == ids.count else { throw StoreError.invalid }
         return config
