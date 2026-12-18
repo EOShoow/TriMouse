@@ -67,6 +67,25 @@ struct InteractionTests {
         #expect(phases == [.began, .changed, .cancelled])
     }
 
+    @Test(arguments: [true, false], [1, -1])
+    func controlWheelPhysicalDirection(inverted: Bool, direction: Int) throws {
+        let raw = direction * (inverted ? -1 : 1)
+        let e = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
+                                     wheel1: Int32(raw * 7), wheel2: -3, wheel3: 0))
+        e.flags = .maskControl
+        e.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(raw * 45))
+        e.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: Double(raw) * 4.5)
+        MouseEventTap.normalizeControlWheel(e, inverted: inverted)
+        #expect(e.getIntegerValueField(.scrollWheelEventDeltaAxis1) == Int64(direction * 7))
+        #expect(e.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == Int64(direction * 45))
+        #expect(e.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) == Double(direction) * 4.5)
+        #expect(e.getIntegerValueField(.scrollWheelEventDeltaAxis2) == -3)
+        #expect(e.flags.contains(.maskControl))
+        var s = ScrollSettings()
+        s.smooth = true
+        #expect(s.controlZoom(MouseEventTap.notches(e).y, flags: e.flags, pan: false) == Double(direction) * 0.05)
+    }
+
     @Test func wheelUnitAndControl() throws {
         let e = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
                                      wheel1: 7, wheel2: -3, wheel3: 0))

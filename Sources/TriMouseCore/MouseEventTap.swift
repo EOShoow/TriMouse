@@ -265,6 +265,9 @@ public final class MouseEventTap {
                                                       frontmost: front?.bundleIdentifier)
         let inactive = owner != nil && owner?.processIdentifier != front?.processIdentifier
         // 一个离散滚轮报告视为一格，避免将 macOS 已加速的行数再当成格数。
+        if effective.scroll.enabled, effective.scroll.controlPass, event.flags.contains(.maskControl) {
+            Self.normalizeControlWheel(event, inverted: NSEvent(cgEvent: event)?.isDirectionInvertedFromDevice ?? false)
+        }
         let delta = Self.notches(event)
         let pid = owner?.processIdentifier ?? front?.processIdentifier
         let s = effective.scroll
@@ -305,6 +308,18 @@ public final class MouseEventTap {
         out.apply(to: event)
         // 保留原始事件的窗口路由信息，避免改投应用进程时丢失窗口号。
         return false
+    }
+
+    // 在捏合和原生转发分流前还原物理方向，保留各字段原有速度及横轴。
+    static func normalizeControlWheel(_ event: CGEvent, inverted: Bool) {
+        guard inverted else { return }
+        // 写入行数会连带重算其余字段，先取齐原值。
+        let lines = event.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let pixels = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        let fixed = event.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        event.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: 0 &- lines)
+        event.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: 0 &- pixels)
+        event.setDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1, value: -fixed)
     }
 
     static func notches(_ event: CGEvent) -> CGPoint {
