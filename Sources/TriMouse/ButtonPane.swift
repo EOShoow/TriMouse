@@ -30,7 +30,12 @@ struct ButtonPane: View {
                     if rule.pan.wrappedValue {
                         ScaleRow("平移死区（共用）", $config.panDeadzone, 1...40, 1, " 点")
                         Toggle("松开后惯性滑动", isOn: rule.panInertia)
-                        Toggle("反向平移", isOn: rule.panInvert)
+                        HStack(spacing: 18) {
+                            Text("平移方向")
+                            Spacer()
+                            Toggle("水平反向", isOn: rule.panInvertHorizontal)
+                            Toggle("垂直反向", isOn: rule.panInvertVertical)
+                        }.toggleStyle(.checkbox)
                     } else {
                         ScaleRow("手势死区（共用）", $config.gestureDeadzone, 1...40, 1, " 点")
                             .onChange(of: config.gestureDeadzone) { _, value in

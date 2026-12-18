@@ -109,7 +109,8 @@ public struct ButtonRule: Codable, Equatable, Sendable {
     public var moves: [String: BindingAction] = [:]
     public var pan = false
     public var panInertia = true
-    public var panInvert = false
+    public var panInvertHorizontal = false
+    public var panInvertVertical = false
     public init() {}
     public var active: Bool {
         pan || click.kind != .none || longPress.kind != .none || moves.values.contains { $0.kind != .none }
@@ -293,6 +294,12 @@ public struct ConfigStore {
             guard var map = value as? Object else { throw StoreError.invalid }
             for (key, item) in map {
                 guard var rule = item as? Object else { throw StoreError.invalid }
+                // 旧版只有一个反向开关，同时控制两轴。保留已单独设置的方向。
+                if let legacy = rule.removeValue(forKey: "panInvert") {
+                    for axis in ["panInvertHorizontal", "panInvertVertical"] where rule[axis] == nil {
+                        rule[axis] = legacy
+                    }
+                }
                 let base = (defaults["buttons"] as? Object)?[key] as? Object ?? blank
                 for field in ["click", "longPress"] {
                     if let fields = rule[field] as? Object {

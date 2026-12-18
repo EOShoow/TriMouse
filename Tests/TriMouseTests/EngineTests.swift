@@ -224,9 +224,22 @@ final class GestureTests {
         #expect(engine.drag(4, to: .init(x: 9, y: 2), time: 0.1) == [.pan(.init(x: -9, y: 2))])
         #expect(engine.up(4, time: 0.12) == [.inertia(.init(x: -27, y: 6))])
     }
+    @Test func testPanAxesAndMomentum() {
+        config.buttons[4]?.pan = true
+        for horizontal in [true, false] {
+            config.buttons[4]?.panInvertHorizontal = horizontal
+            config.buttons[4]?.panInvertVertical = !horizontal
+            press(4)
+            let sign: CGFloat = horizontal ? 1 : -1
+            #expect(engine.drag(4, to: .init(x: 9, y: -2), time: 0.1) == [.pan(.init(x: 9 * sign, y: -2 * sign))])
+            #expect(engine.drag(4, to: .zero, time: 0.2) == [.pan(.init(x: -9 * sign, y: 2 * sign))])
+            #expect(engine.up(4, time: 0.22) == [.inertia(.init(x: -27 * sign, y: 6 * sign))])
+        }
+    }
     @Test func testInvertedPanWithoutMomentum() {
         config.buttons[4]?.pan = true
-        config.buttons[4]?.panInvert = true
+        config.buttons[4]?.panInvertHorizontal = true
+        config.buttons[4]?.panInvertVertical = true
         config.buttons[4]?.panInertia = false
         press(4)
         #expect(engine.drag(4, to: .init(x: 10, y: 6), time: 0.1) == [.pan(.init(x: 10, y: -6))])

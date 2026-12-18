@@ -152,9 +152,9 @@ public struct ButtonGestureEngine {
             s.phase = s.rule.pan ? .pan : .gestureActive
         }
         if s.phase == .pan {
-            let sign = s.rule.panInvert ? -1.0 : 1.0
             s.anchor = point
-            s.lastPan = CGPoint(x: -dx * sign, y: dy * sign)
+            s.lastPan = CGPoint(x: s.rule.panInvertHorizontal ? dx : -dx,
+                                y: s.rule.panInvertVertical ? -dy : dy)
             s.lastTime = time
             return [.pan(s.lastPan)]
         }

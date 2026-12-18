@@ -270,7 +270,10 @@ private struct Parser {
         }
         for number in rules.keys where rules[number]?.pan == true {
             if let inertia = item.flag("panInertia") { rules[number]?.panInertia = inertia }
-            if let invert = item.flag("panInvert") { rules[number]?.panInvert = invert }
+            if let invert = item.flag("panInvert") {
+                rules[number]?.panInvertHorizontal = invert
+                rules[number]?.panInvertVertical = invert
+            }
         }
         // 避免重复的应用快照遮蔽后续全局按键编辑。
         if rules != result.buttons { p.buttons = rules }

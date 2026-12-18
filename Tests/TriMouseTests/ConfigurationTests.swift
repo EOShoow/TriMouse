@@ -172,7 +172,8 @@ struct ImportTests {
         #expect(rule.moves["down"]?.multiShot == true)
         #expect(rule.moves["left"] == nil)
         #expect(c.buttons[4]?.pan == true)
-        #expect(c.buttons[4]?.panInvert == true)
+        #expect(c.buttons[4]?.panInvertHorizontal == true)
+        #expect(c.buttons[4]?.panInvertVertical == true)
         #expect(c.buttons[4]?.panInertia == false)
         #expect(c.buttons[4]?.click.flags == arrowFlags.rawValue)
         #expect(c.buttons[4]?.click.keyCode == 123)
@@ -303,4 +304,16 @@ struct ImportTests {
         #expect(try ConfigStore.decode(JSONEncoder().encode(c)) == c)
         #expect(try Data(contentsOf: url) == before)
     }
+}
+
+@Test func legacyPanAxesRoundTrip() throws {
+    let data = Data(#"{"buttons":{"4":{"panInvert":true},"3":{"panInvert":false}}}"#.utf8)
+    var config = try ConfigStore.decode(data)
+    #expect(config.buttons[4]?.panInvertHorizontal == true)
+    #expect(config.buttons[4]?.panInvertVertical == true)
+    #expect(config.buttons[3]?.panInvertHorizontal == false)
+    #expect(config.buttons[3]?.panInvertVertical == false)
+    config.buttons[4]?.panInvertVertical = false
+    let restored = try ConfigStore.decode(JSONEncoder().encode(config))
+    #expect(restored == config)
 }
