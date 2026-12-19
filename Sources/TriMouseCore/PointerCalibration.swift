@@ -53,7 +53,7 @@ protocol PointerBackend: AnyObject {
 
 @MainActor
 private final class IOKitPointerBackend: PointerBackend {
-    private lazy var client = IOHIDEventSystemClientCreateSimpleClient(nil)
+    private var client: IOHIDEventSystemClient?
     private var services: [UInt64: IOHIDServiceClient] = [:]
 
     private func eligible(_ service: IOHIDServiceClient) -> Bool {
@@ -73,15 +73,19 @@ private final class IOKitPointerBackend: PointerBackend {
     }
 
     func devices() throws -> Set<UInt64> {
-        guard let all = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else {
+        // SimpleClient 不会接收热插拔更新，每次枚举重建短生命周期客户端以避免漏掉重连后的外接鼠标。
+        let fresh = IOHIDEventSystemClientCreateSimpleClient(nil)
+        guard let all = IOHIDEventSystemClientCopyServices(fresh) as? [IOHIDServiceClient] else {
             throw CalibrationError.unreadable
         }
-        services.removeAll(keepingCapacity: true)
+        var found: [UInt64: IOHIDServiceClient] = [:]
         for service in all where IOHIDServiceClientConformsTo(service, 1, 2) != 0 && eligible(service) {
             if let id = IOHIDServiceClientGetRegistryID(service) as? NSNumber {
-                services[id.uint64Value] = service
+                found[id.uint64Value] = service
             }
         }
+        client = fresh
+        services = found
         return Set(services.keys)
     }
 

@@ -1,4 +1,4 @@
-# TriMouse 0.1.4
+# TriMouse 0.1.5
 
 面向 macOS 14 及以上的中文菜单栏应用。使用 Swift 6、SwiftUI、AppKit 和 Core Graphics，无第三方依赖。通过 Core Graphics 处理滚轮、鼠标手势和快捷键。外接鼠标校准、实体键盘改键通过 IOKit 临时应用到匹配设备，暂停和正常退出时还原，不修改全局鼠标偏好或设备固件。
 

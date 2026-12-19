@@ -8,6 +8,7 @@ private final class MockKeyboardBackend: KeyboardBackend {
     enum Failure: Error { case blocked }
     var values: [UInt64: [HIDMapping]] = [:]
     var products: [UInt64: String] = [:]
+    var retiredIDs: Set<UInt64> = []
     var writes = 0
     var reads = 0
     var scans = 0
@@ -23,6 +24,7 @@ private final class MockKeyboardBackend: KeyboardBackend {
         if failScan { throw Failure.blocked }
         return Array(values.keys)
     }
+    func retired(_ device: UInt64) -> Bool { retiredIDs.contains(device) }
     func product(for device: UInt64) -> String? { products[device] }
     func read(_ device: UInt64) -> KeyboardRead {
         reads += 1
@@ -464,5 +466,52 @@ struct KeyboardTests {
         try remapper.restore()
         #expect(backend.scans == scans)
         #expect(backend.writes == 0)
+    }
+
+    @Test func wakeResetReappliesWithoutConflict() throws {
+        let backend = MockKeyboardBackend()
+        let remapper = KeyboardRemapper(backend: backend)
+        backend.values[1] = []
+        try remapper.update(settings)
+        #expect(backend.values[1] == [home])
+        // 系统休眠唤醒后同一 RegistryID 的临时映射被清空
+        backend.values[1] = []
+        remapper.noteWake()
+        try remapper.update(settings)
+        #expect(backend.values[1] == [home])
+        #expect(backend.writes == 2)
+        try remapper.restore()
+        #expect(backend.values[1] == [])
+    }
+
+    @Test func wakeStillDetectsExternalRuleReplacement() throws {
+        let backend = MockKeyboardBackend()
+        let remapper = KeyboardRemapper(backend: backend)
+        backend.values[1] = []
+        try remapper.update(settings)
+        #expect(backend.values[1] == [home])
+        // 唤醒后如果存在非空外部改键，仍按冲突保留外部设置
+        backend.values[1] = [old]
+        remapper.noteWake()
+        #expect(throws: MappingError.conflict) { try remapper.update(settings) }
+        #expect(backend.values[1] == [old])
+    }
+
+    @Test func retiredKeyboardDoesNotBlockRestoreAndNewIDApplies() throws {
+        let backend = MockKeyboardBackend()
+        let remapper = KeyboardRemapper(backend: backend)
+        backend.products = [1: "POP Icon Keys"]
+        backend.values = [1: []]
+        try remapper.update(settings)
+        #expect(backend.values[1] == [home])
+        // 蓝牙键盘休眠断开后旧 IOService 销毁，重连后获得新 RegistryID
+        backend.values.removeValue(forKey: 1)
+        backend.retiredIDs.insert(1)
+        backend.products[2] = "POP Icon Keys"
+        backend.values[2] = []
+        try remapper.update(settings)
+        #expect(backend.values[2] == [home])
+        try remapper.restore()
+        #expect(backend.values[2] == [])
     }
 }

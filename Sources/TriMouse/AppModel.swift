@@ -100,6 +100,7 @@ final class AppModel: ObservableObject {
 
     func wake() {
         tap.stop()
+        remapper.noteWake()
         refresh()
     }
 

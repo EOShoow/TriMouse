@@ -95,12 +95,14 @@ enum KeyboardRead: Equatable {
 @MainActor
 protocol KeyboardBackend {
     func devices() throws -> [UInt64]
+    func retired(_ device: UInt64) -> Bool
     func product(for device: UInt64) -> String?
     func read(_ device: UInt64) -> KeyboardRead
     func write(_ mappings: [HIDMapping], to device: UInt64) throws
 }
 
 extension KeyboardBackend {
+    func retired(_ device: UInt64) -> Bool { false }
     func product(for device: UInt64) -> String? { nil }
 }
 
@@ -121,12 +123,14 @@ enum MappingError: LocalizedError {
 // Apple TN2450。不同服务可能已有不同的 UserKeyMapping，不能全局覆盖。
 @MainActor
 private final class IOKitKeyboardBackend: KeyboardBackend {
-    private lazy var client = IOHIDEventSystemClientCreateSimpleClient(nil)
+    private var client: IOHIDEventSystemClient?
     private var services: [UInt64: IOHIDServiceClient] = [:]
     private let key = kIOHIDUserKeyUsageMapKey as CFString
 
     func devices() throws -> [UInt64] {
-        guard let all = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] else {
+        // SimpleClient 不会接收热插拔更新，每次枚举重建短生命周期客户端以避免漏掉重连后的蓝牙/USB 键盘。
+        let fresh = IOHIDEventSystemClientCreateSimpleClient(nil)
+        guard let all = IOHIDEventSystemClientCopyServices(fresh) as? [IOHIDServiceClient] else {
             throw MappingError.unavailable
         }
         var keyboards: [UInt64: IOHIDServiceClient] = [:]
@@ -135,8 +139,20 @@ private final class IOKitKeyboardBackend: KeyboardBackend {
             guard let id = IOHIDServiceClientGetRegistryID(service) as? NSNumber else { continue }
             keyboards[id.uint64Value] = service
         }
+        client = fresh
         services = keyboards
         return Array(services.keys)
+    }
+
+    func retired(_ device: UInt64) -> Bool {
+        var iterator: io_iterator_t = IO_OBJECT_NULL
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IORegistryEntryIDMatching(device), &iterator) == KERN_SUCCESS
+        else { return false }
+        defer { IOObjectRelease(iterator) }
+        let entry = IOIteratorNext(iterator)
+        guard entry != IO_OBJECT_NULL else { return IOIteratorIsValid(iterator) != 0 }
+        IOObjectRelease(entry)
+        return false
     }
 
     func product(for device: UInt64) -> String? {
@@ -147,7 +163,8 @@ private final class IOKitKeyboardBackend: KeyboardBackend {
     func read(_ device: UInt64) -> KeyboardRead {
         guard let service = services[device] else { return .readFailed }
         return KeyboardRead.capture(copy: { IOHIDServiceClientCopyProperty(service, key) }, accessible: {
-            guard let online = IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient],
+            let probe = IOHIDEventSystemClientCreateSimpleClient(nil)
+            guard let online = IOHIDEventSystemClientCopyServices(probe) as? [IOHIDServiceClient],
                   online.contains(where: { (IOHIDServiceClientGetRegistryID($0) as? NSNumber)?.uint64Value == device })
             else { return false }
             return IOHIDServiceClientCopyProperty(service, kIOHIDPrimaryUsagePageKey as CFString) is NSNumber
@@ -249,6 +266,11 @@ public final class KeyboardRemapper {
         var failure: Error?
         for id in sessions.keys where !online.contains(id) {
             guard var session = sessions[id] else { continue }
+            // 已销毁的 IOService 不再保留临时映射，避免蓝牙/USB 重连换 ID 后阻塞退出或暂停。
+            if backend.retired(id) {
+                sessions[id] = nil
+                continue
+            }
             if settings.effectiveGroups(for: session.product).isEmpty {
                 guard session.needsRestore else { sessions[id] = nil; continue }
                 session.pendingRestore = true
@@ -315,6 +337,13 @@ public final class KeyboardRemapper {
         session.reconnectedEmpty = false
         sessions[id] = session
         if accepted.count != groups.count { throw MappingError.conflict }
+    }
+
+    // 系统休眠唤醒后，同 RegistryID 的键盘服务也可能被系统清空临时映射，不应误判为外部冲突。
+    public func noteWake() {
+        for id in sessions.keys {
+            sessions[id]?.reconnected = true
+        }
     }
 
     public func restore() throws { try update(KeyboardSettings()) }

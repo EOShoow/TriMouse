@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var item: NSStatusItem?
     private var window: NSWindow?
     private var timer: Timer?
+    private var hidWatcher: HIDArrivalWatcher?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -37,6 +38,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         workspace.addObserver(self, selector: #selector(woke), name: NSWorkspace.didWakeNotification, object: nil)
         model.start()
         menuNeedsUpdate(menu)
+        let watcher = HIDArrivalWatcher { [weak self] in
+            self?.model.refresh()
+        }
+        watcher.start()
+        hidWatcher = watcher
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.model.refresh() }
         }
@@ -115,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        hidWatcher?.stop()
         timer?.invalidate()
         model.stop()
     }
